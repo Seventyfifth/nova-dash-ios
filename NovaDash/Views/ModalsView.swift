@@ -97,16 +97,7 @@ struct UpgradesModalView: View {
                 .frame(height: 7)
 
                 if highestLoc < GameContent.locations.count {
-                    let msg: String = {
-                        if prog.current >= prog.required && !bossDone {
-                            return "Максимум прокачки достигнут! Пройди Босса Локации \(highestLoc), чтобы открыть Локацию \(highestLoc + 1)!"
-                        } else if bossDone {
-                            return "Босс повержен ✓ Докачай все модули до Ур.\(cap), чтобы открыть Локацию \(highestLoc + 1)!"
-                        } else {
-                            return "Прокачай всё до Ур.\(cap) и победи Босса Локации \(highestLoc) для перехода дальше."
-                        }
-                    }()
-                    Text(msg)
+                    Text(upgradeHintText(highestLoc: highestLoc, cap: cap, prog: prog, bossDone: bossDone))
                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
                         .foregroundColor(Color.white.opacity(0.72))
                 }
@@ -220,6 +211,16 @@ struct UpgradesModalView: View {
             .buttonStyle(ScalePressStyle())
         }
     }
+
+    private func upgradeHintText(highestLoc: Int, cap: Int, prog: (current: Int, required: Int), bossDone: Bool) -> String {
+        if prog.current >= prog.required && !bossDone {
+            return "Максимум прокачки достигнут! Пройди Босса Локации \(highestLoc), чтобы открыть Локацию \(highestLoc + 1)!"
+        } else if bossDone {
+            return "Босс повержен ✓ Докачай все модули до Ур.\(cap), чтобы открыть Локацию \(highestLoc + 1)!"
+        } else {
+            return "Прокачай всё до Ур.\(cap) и победи Босса Локации \(highestLoc) для перехода дальше."
+        }
+    }
 }
 
 // MARK: - Locations Map Modal (6 Escalating Worlds)
@@ -249,7 +250,9 @@ struct LocationsModalView: View {
                     let unlocked = store.isLocationUnlocked(loc.id)
                     let selected = store.selectedLocationID == loc.id
                     let cleared = store.isLocationCleared(loc.id)
-                    let prevProg = loc.id > 1 ? store.upgradeProgress(forLocationID: loc.id - 1) : (0, 0)
+                    let prevProg: (current: Int, required: Int) = loc.id > 1
+                        ? store.upgradeProgress(forLocationID: loc.id - 1)
+                        : (current: 0, required: 0)
                     let prevBossDone = loc.id > 1 ? store.isLocationCleared(loc.id - 1) : true
 
                     Button {

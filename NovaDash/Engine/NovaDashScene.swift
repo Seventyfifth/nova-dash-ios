@@ -1030,7 +1030,7 @@ final class NovaDashScene: SKScene {
         glow.alpha = 0.42
         root.addChild(glow)
 
-        let tex = enemyTextures[kind] ?? starTexture!
+        let tex = enemyTextures[kind] ?? starTexture
         let body = SKSpriteNode(texture: tex)
         body.color = .white
         body.colorBlendFactor = 0.0
