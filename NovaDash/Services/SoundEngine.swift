@@ -14,9 +14,14 @@ final class SoundEngine {
     private var players: [AVAudioPlayerNode] = []
     private var nextPlayerIndex: Int = 0
     private var isConfigured: Bool = false
+    private var isInterrupted: Bool = false
+    private var needsRestart: Bool = false
 
     private var lastDustTime: TimeInterval = 0
     private var lastBounceTime: TimeInterval = 0
+    private var lastHitTime: TimeInterval = 0
+    private var lastExplosionTime: TimeInterval = 0
+    private var lastLightningTime: TimeInterval = 0
 
     // Pre-synthesized zero-latency buffers
     private var uiTapBuf: AVAudioPCMBuffer?
@@ -47,6 +52,7 @@ final class SoundEngine {
         self.format = AVAudioFormat(standardFormatWithSampleRate: 44100.0, channels: 1)!
         synthesizeAllBuffers()
         setupAudioSessionAndEngine()
+        observeAudioNotifications()
     }
 
     private func setupAudioSessionAndEngine() {
@@ -55,10 +61,10 @@ final class SoundEngine {
             try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            // Non-fatal; audio will remain silent if session unavailable
+            // Non-fatal
         }
 
-        let poolCount = 10
+        let poolCount = 12
         for _ in 0..<poolCount {
             let node = AVAudioPlayerNode()
             engine.attach(node)
@@ -67,17 +73,56 @@ final class SoundEngine {
         }
         engine.mainMixerNode.outputVolume = 0.65
         engine.prepare()
-        try? engine.start()
-        isConfigured = true
+        do {
+            try engine.start()
+            isConfigured = true
+        } catch {
+            isConfigured = true
+            needsRestart = true
+        }
+    }
+
+    private func observeAudioNotifications() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.needsRestart = true
+            }
+        }
+
+        center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                guard let self = self else { return }
+                if typeRaw == AVAudioSession.InterruptionType.began.rawValue {
+                    self.isInterrupted = true
+                    self.needsRestart = true
+                } else if typeRaw == AVAudioSession.InterruptionType.ended.rawValue {
+                    self.isInterrupted = false
+                    self.needsRestart = true
+                }
+            }
+        }
     }
 
     private func ensureRunning() -> Bool {
-        guard isEnabled, isConfigured else { return false }
-        if !engine.isRunning {
+        guard isEnabled, isConfigured, !isInterrupted else { return false }
+        if needsRestart || !engine.isRunning {
+            needsRestart = false
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
+                engine.prepare()
                 try engine.start()
             } catch {
+                needsRestart = true
                 return false
             }
         }
@@ -88,10 +133,18 @@ final class SoundEngine {
         guard let buffer = buffer, ensureRunning(), !players.isEmpty else { return }
         let player = players[nextPlayerIndex]
         nextPlayerIndex = (nextPlayerIndex + 1) % players.count
-        player.stop()
+
+        // Safety: verify node is still attached to our running engine to prevent NSException
+        guard player.engine === engine, engine.isRunning else {
+            needsRestart = true
+            return
+        }
+
         player.volume = volume
         player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
-        player.play()
+        if !player.isPlaying {
+            player.play()
+        }
     }
 
     // MARK: - Public Playback API
@@ -102,12 +155,16 @@ final class SoundEngine {
 
     func playBounce() {
         let now = CACurrentMediaTime()
-        guard now - lastBounceTime > 0.045 else { return }
+        guard now - lastBounceTime > 0.05 else { return }
         lastBounceTime = now
         play(bounceBuf, volume: 0.68)
     }
 
     func playHit(combo: Int, killed: Bool) {
+        let now = CACurrentMediaTime()
+        guard now - lastHitTime > 0.032 else { return }
+        lastHitTime = now
+
         if !killed {
             play(softHitBuf, volume: 0.65)
             return
@@ -118,14 +175,27 @@ final class SoundEngine {
     }
 
     func playShieldClang() { play(shieldClangBuf, volume: 0.78) }
-    func playExplosion(big: Bool) { play(big ? explosionBigBuf : explosionSmallBuf, volume: big ? 0.95 : 0.78) }
-    func playLightning() { play(lightningBuf, volume: 0.62) }
+
+    func playExplosion(big: Bool) {
+        let now = CACurrentMediaTime()
+        guard now - lastExplosionTime > 0.06 else { return }
+        lastExplosionTime = now
+        play(big ? explosionBigBuf : explosionSmallBuf, volume: big ? 0.95 : 0.78)
+    }
+
+    func playLightning() {
+        let now = CACurrentMediaTime()
+        guard now - lastLightningTime > 0.055 else { return }
+        lastLightningTime = now
+        play(lightningBuf, volume: 0.62)
+    }
+
     func playLaserFire() { play(laserBuf, volume: 0.70) }
     func playPlayerHit() { play(playerHitBuf, volume: 0.95) }
 
     func playDust() {
         let now = CACurrentMediaTime()
-        guard now - lastDustTime > 0.055 else { return }
+        guard now - lastDustTime > 0.065 else { return }
         lastDustTime = now
         play(dustBuf, volume: 0.42)
     }
@@ -167,21 +237,18 @@ final class SoundEngine {
     private func synthesizeAllBuffers() {
         let twoPi = Double.pi * 2.0
 
-        // UI Tap
         uiTapBuf = makeBuffer(duration: 0.065) { t, _ in
             let env = exp(-t * 58.0)
             let freq = 680.0 + t * 4200.0
             return sin(twoPi * freq * t) * env * 0.35
         }
 
-        // Slow-mo enter glide
         slowMoBuf = makeBuffer(duration: 0.19) { t, _ in
             let env = sin(min(1.0, t / 0.03) * Double.pi * 0.5) * exp(-t * 16.0)
             let freq = 310.0 * pow(0.45, t / 0.19)
             return sin(twoPi * freq * t) * env * 0.32
         }
 
-        // Dash punch + filtered noise whoosh
         var lpState = 0.0
         dashBuf = makeBuffer(duration: 0.24) { t, noise in
             let subEnv = exp(-t * 17.0)
@@ -189,27 +256,22 @@ final class SoundEngine {
             let sub = sin(twoPi * subFreq * t) * subEnv * 0.55
 
             let whooshEnv = sin(min(1.0, t / 0.035) * Double.pi * 0.5) * exp(-t * 12.0)
-            let alpha = 0.22
-            lpState += alpha * (noise - lpState)
-            let whoosh = lpState * whooshEnv * 0.55
-            return sub + whoosh
+            lpState += 0.22 * (noise - lpState)
+            return sub + lpState * whooshEnv * 0.55
         }
 
-        // Ricochet glass ping
         bounceBuf = makeBuffer(duration: 0.11) { t, _ in
             let env = exp(-t * 32.0)
             let f1 = 780.0 + t * 3200.0
             return (sin(twoPi * f1 * t) * 0.65 + sin(twoPi * f1 * 2.0 * t) * 0.25) * env * 0.45
         }
 
-        // Soft non-lethal hit
         softHitBuf = makeBuffer(duration: 0.11) { t, _ in
             let env = exp(-t * 28.0)
             let f = 420.0 * pow(0.7, t / 0.11)
             return sin(twoPi * f * t) * env * 0.42
         }
 
-        // 12 Pentatonic combo kill chimes
         comboKillBufs = Self.pentatonic.map { freq in
             makeBuffer(duration: 0.27) { t, _ in
                 let env = exp(-t * 11.5)
@@ -219,7 +281,6 @@ final class SoundEngine {
             }
         }
 
-        // Metallic shield clang
         shieldClangBuf = makeBuffer(duration: 0.17) { t, _ in
             let env = exp(-t * 20.0)
             let s = sin(twoPi * 315.0 * t) * 0.45
@@ -228,7 +289,6 @@ final class SoundEngine {
             return tanh(s * 1.4) * env * 0.50
         }
 
-        // Explosions (small & big)
         var expLp1 = 0.0
         explosionSmallBuf = makeBuffer(duration: 0.30) { t, noise in
             let env = exp(-t * 10.5)
@@ -246,21 +306,18 @@ final class SoundEngine {
             return tanh((boom + expLp2 * 0.85 + crackle) * 1.25) * env * 0.78
         }
 
-        // Chain lightning zap
         lightningBuf = makeBuffer(duration: 0.10) { t, noise in
             let env = exp(-t * 28.0)
             let f = 1750.0 * pow(0.22, t / 0.10)
             return (self.triangle(f * t) * 0.55 + noise * 0.28) * env * 0.52
         }
 
-        // Laser fire
         laserBuf = makeBuffer(duration: 0.24) { t, _ in
             let env = exp(-t * 12.0)
             let f = 920.0 * pow(0.26, t / 0.24)
             return tanh(self.triangle(f * t) * 1.6) * env * 0.50
         }
 
-        // Player damage hit
         var hitLp = 0.0
         playerHitBuf = makeBuffer(duration: 0.36) { t, noise in
             let env = exp(-t * 8.5)
@@ -269,14 +326,12 @@ final class SoundEngine {
             return tanh((sin(twoPi * f * t) * 0.7 + hitLp * 0.6) * 1.4) * env * 0.78
         }
 
-        // Stardust sparkle
         dustBuf = makeBuffer(duration: 0.075) { t, _ in
             let env = exp(-t * 42.0)
             let f = 1480.0 + t * 3800.0
             return sin(twoPi * f * t) * env * 0.36
         }
 
-        // Wave clear rising chord
         let waveNotes = [523.25, 659.25, 783.99, 1046.50]
         waveClearBuf = makeBuffer(duration: 0.56) { t, _ in
             var sum = 0.0
@@ -290,7 +345,6 @@ final class SoundEngine {
             return sum
         }
 
-        // Boss alert dual pulse
         bossAlertBuf = makeBuffer(duration: 0.62) { t, _ in
             var sum = 0.0
             for offset in [0.0, 0.30] {
@@ -304,7 +358,6 @@ final class SoundEngine {
             return sum
         }
 
-        // Perk pick sparkle
         let perkNotes = [659.25, 987.77, 1318.51]
         perkPickBuf = makeBuffer(duration: 0.42) { t, _ in
             var sum = 0.0
@@ -318,7 +371,6 @@ final class SoundEngine {
             return sum
         }
 
-        // Game Over descending chord
         let goNotes = [440.0, 349.23, 293.66, 220.0]
         gameOverBuf = makeBuffer(duration: 0.72) { t, _ in
             var sum = 0.0

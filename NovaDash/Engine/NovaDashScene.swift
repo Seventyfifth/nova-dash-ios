@@ -1,17 +1,18 @@
 import SpriteKit
 import UIKit
 
-// MARK: - Internal Entity Models
+// MARK: - Internal Entity & Pooled VFX Models
 
 private final class EnemyEntity {
     let id = UUID()
     let kind: EnemyKind
     let rootNode: SKNode
-    let bodyShape: SKShapeNode
+    let bodySprite: SKSpriteNode
     let glowSprite: SKSpriteNode
-    var shieldNode: SKShapeNode?
-    var laserLine: SKShapeNode?
-    var spawnRing: SKShapeNode?
+    var innerSprite: SKSpriteNode?
+    var shieldSprite: SKSpriteNode?
+    var laserSprite: SKSpriteNode?
+    var spawnRing: SKSpriteNode?
 
     var pos: CGPoint
     var vel: CGPoint = .zero
@@ -20,9 +21,9 @@ private final class EnemyEntity {
     var maxHP: CGFloat
     var angle: CGFloat = 0
     var shieldAngle: CGFloat = 0
-    var spawnTimer: CGFloat = 0.75
+    var spawnTimer: CGFloat = 0.72
     var hitFlash: CGFloat = 0
-    var hitCooldown: CGFloat = 0
+    var isDead: Bool = false
 
     // AI timers
     var attackTimer: CGFloat = 1.6
@@ -32,7 +33,7 @@ private final class EnemyEntity {
     var bossPhase: Int = 0
     var bossPhaseTimer: CGFloat = 3.2
     var bossCrossAngle: CGFloat = 0
-    var bossLaserNodes: [SKShapeNode] = []
+    var bossLaserSprites: [SKSpriteNode] = []
 
     init(
         kind: EnemyKind,
@@ -40,7 +41,7 @@ private final class EnemyEntity {
         radius: CGFloat,
         hp: CGFloat,
         rootNode: SKNode,
-        bodyShape: SKShapeNode,
+        bodySprite: SKSpriteNode,
         glowSprite: SKSpriteNode
     ) {
         self.kind = kind
@@ -49,13 +50,13 @@ private final class EnemyEntity {
         self.hp = hp
         self.maxHP = hp
         self.rootNode = rootNode
-        self.bodyShape = bodyShape
+        self.bodySprite = bodySprite
         self.glowSprite = glowSprite
     }
 }
 
 private final class ProjectileEntity {
-    let node: SKNode
+    let node: SKSpriteNode
     var pos: CGPoint
     var vel: CGPoint
     var radius: CGFloat
@@ -63,7 +64,7 @@ private final class ProjectileEntity {
     let isPlayerSpark: Bool
     var damage: CGFloat
 
-    init(node: SKNode, pos: CGPoint, vel: CGPoint, radius: CGFloat, life: CGFloat, isPlayerSpark: Bool, damage: CGFloat = 1) {
+    init(node: SKSpriteNode, pos: CGPoint, vel: CGPoint, radius: CGFloat, life: CGFloat, isPlayerSpark: Bool, damage: CGFloat = 1) {
         self.node = node
         self.pos = pos
         self.vel = vel
@@ -78,7 +79,7 @@ private final class DustEntity {
     let node: SKSpriteNode
     var pos: CGPoint
     var vel: CGPoint
-    let value: Int
+    var value: Int
     var life: CGFloat = 12.0
 
     init(node: SKSpriteNode, pos: CGPoint, vel: CGPoint, value: Int) {
@@ -90,7 +91,7 @@ private final class DustEntity {
 }
 
 private final class BladeEmberEntity {
-    let node: SKShapeNode
+    let node: SKSpriteNode
     var pos: CGPoint
     let radius: CGFloat
     var life: CGFloat
@@ -98,7 +99,7 @@ private final class BladeEmberEntity {
     let damage: CGFloat
     var hitEnemyIDs: Set<UUID> = []
 
-    init(node: SKShapeNode, pos: CGPoint, radius: CGFloat, life: CGFloat, damage: CGFloat) {
+    init(node: SKSpriteNode, pos: CGPoint, radius: CGFloat, life: CGFloat, damage: CGFloat) {
         self.node = node
         self.pos = pos
         self.radius = radius
@@ -108,6 +109,41 @@ private final class BladeEmberEntity {
     }
 }
 
+private struct PooledParticle {
+    let node: SKSpriteNode
+    var active: Bool = false
+    var pos: CGPoint = .zero
+    var vx: CGFloat = 0
+    var vy: CGFloat = 0
+    var life: CGFloat = 0
+    var maxLife: CGFloat = 0.3
+    var baseSize: CGFloat = 8
+}
+
+private struct PooledRing {
+    let node: SKSpriteNode
+    var active: Bool = false
+    var life: CGFloat = 0
+    var maxLife: CGFloat = 0.25
+    var startSize: CGFloat = 24
+    var endSize: CGFloat = 100
+}
+
+private struct PooledBolt {
+    let node: SKSpriteNode
+    var active: Bool = false
+    var life: CGFloat = 0
+    var maxLife: CGFloat = 0.16
+}
+
+private struct PooledLabel {
+    let node: SKLabelNode
+    var active: Bool = false
+    var life: CGFloat = 0
+    var maxLife: CGFloat = 0.58
+    var startY: CGFloat = 0
+}
+
 private struct StarSpec {
     let node: SKSpriteNode
     let speed: CGFloat
@@ -115,7 +151,7 @@ private struct StarSpec {
     let baseAlpha: CGFloat
 }
 
-// MARK: - NovaDash SpriteKit Engine
+// MARK: - High-Performance Pooled Metal SpriteKit Engine
 
 final class NovaDashScene: SKScene {
 
@@ -144,15 +180,32 @@ final class NovaDashScene: SKScene {
     private let fxFrontLayer = SKNode()
     private let aimLayer = SKNode()
 
-    // Procedural Textures
+    // Pre-baked Procedural Textures (Single-pass GPU batching, zero runtime shape rasterization!)
     private var glowTexture: SKTexture!
     private var starTexture: SKTexture!
+    private var ringTexture: SKTexture!
+    private var beamTexture: SKTexture!
+    private var orbTexture: SKTexture!
+    private var shieldArcTexture: SKTexture!
+    private var bossInnerTexture: SKTexture!
+    private var enemyTextures: [EnemyKind: SKTexture] = [:]
 
     // Background & Arena
     private var stars: [StarSpec] = []
     private let nebulaGlow = SKSpriteNode()
     private let arenaBorder = SKShapeNode()
-    private let slowMoVignette = SKShapeNode()
+    private let slowMoOverlay = SKSpriteNode()
+
+    // Zero-Allocation VFX Pools
+    private var particlePool: [PooledParticle] = []
+    private var particleCursor: Int = 0
+    private var ringPool: [PooledRing] = []
+    private var ringCursor: Int = 0
+    private var boltPool: [PooledBolt] = []
+    private var boltCursor: Int = 0
+    private var labelPool: [PooledLabel] = []
+    private var labelCursor: Int = 0
+    private var lastScorePopupTime: CGFloat = -1
 
     // Player Nodes & State
     private let playerRoot = SKNode()
@@ -160,9 +213,8 @@ final class NovaDashScene: SKScene {
     private let playerAura = SKShapeNode()
     private let playerBody = SKShapeNode()
     private let playerRing = SKShapeNode()
-    private let slowMoRing = SKShapeNode()
-    private let trailGlowNode = SKShapeNode()
-    private let trailCoreNode = SKShapeNode()
+    private var slowMoDots: [SKSpriteNode] = []
+    private var trailSprites: [SKSpriteNode] = []
 
     private var playerPos: CGPoint = .zero
     private var playerVel: CGPoint = .zero
@@ -177,22 +229,22 @@ final class NovaDashScene: SKScene {
     private var bladeEmberTimer: CGFloat = 0
     private var activeSkin: CoreSkin = GameContent.skins[0]
 
-    // Aiming & Bullet-Time
+    // Aiming & Bullet-Time (all pooled SKSpriteNode!)
     private var isAiming: Bool = false
     private var aimTouchStart: CGPoint = .zero
     private var aimTouchCurrent: CGPoint = .zero
     private var slowMoStamina: CGFloat = 1.0
     private var worldTimeScale: CGFloat = 1.0
-    private let aimAnchorRing = SKShapeNode()
-    private let aimTetherLine = SKShapeNode()
-    private var aimDotPool: [SKShapeNode] = []
-    private var aimBounceMarkers: [SKShapeNode] = []
+    private let aimAnchorSprite = SKSpriteNode()
+    private let aimTetherSprite = SKSpriteNode()
+    private var aimDotPool: [SKSpriteNode] = []
+    private var aimBounceMarkers: [SKSpriteNode] = []
 
     // Tutorial hint
     private let tutorialNode = SKNode()
     private var tutorialPhase: CGFloat = 0
 
-    // Simulation & Wave State
+    // Simulation, Campaign Location & Autosave State
     private var isTitleMode: Bool = true
     private var isSimPaused: Bool = false
     private var isAlive: Bool = false
@@ -201,20 +253,25 @@ final class NovaDashScene: SKScene {
     private var hitStopTimer: CGFloat = 0
     private var shakeStrength: CGFloat = 0
 
-    private var wave: Int = 1
+    private var currentLocation: LocationDefinition = GameContent.locations[0]
+    private var stage: Int = 1
     private var score: Int = 0
+    private var bankedScore: Int = 0
+    private var runDust: Int = 0
+    private var bankedDust: Int = 0
+    private var kills: Int = 0
+    private var bankedKills: Int = 0
     private var combo: Int = 0
     private var maxCombo: Int = 0
     private var comboTimer: CGFloat = 0
-    private var kills: Int = 0
-    private var runDust: Int = 0
     private var hp: Int = 4
     private var maxHP: Int = 4
-    private var vampiricUsedThisWave: Bool = false
-    private var waveClearPending: Bool = false
-    private var waveTransitionTriggered: Bool = false
-    private var waveDelayTimer: CGFloat = 0
+    private var vampiricUsedThisStage: Bool = false
+    private var stageClearPending: Bool = false
+    private var stageTransitionTriggered: Bool = false
+    private var stageDelayTimer: CGFloat = 0
     private var perks: [PerkID: Int] = [:]
+    private var permUpgrades: [UpgradeID: Int] = [:]
 
     // Dynamic Entities
     private var enemies: [EnemyEntity] = []
@@ -222,20 +279,23 @@ final class NovaDashScene: SKScene {
     private var dustMotes: [DustEntity] = []
     private var bladeEmbers: [BladeEmberEntity] = []
 
-    // Throttled HUD sync
+    // Throttled HUD & Autosave timers
     private var hudSyncAccumulator: CGFloat = 0
+    private var autosaveAccumulator: CGFloat = 0
 
     // Constants
-    private let dashKillSpeed: CGFloat = 335
+    private let dashKillSpeed: CGFloat = 330
     private let maxPullDistance: CGFloat = 155
     private let minCancelDistance: CGFloat = 18
+    private let maxActiveDustMotes: Int = 24
+    private let maxActiveEmbers: Int = 16
 
     private var arenaRect: CGRect {
         let side: CGFloat = 14
         let top = max(112, topSafeInset)
         let bottom = max(24, bottomSafeInset)
-        let w = max(200, size.width - side * 2)
-        let h = max(300, size.height - top - bottom)
+        let w = max(220, size.width - side * 2)
+        let h = max(320, size.height - top - bottom)
         return CGRect(x: side, y: bottom, width: w, height: h)
     }
 
@@ -247,10 +307,10 @@ final class NovaDashScene: SKScene {
         anchorPoint = .zero
 
         if glowTexture == nil {
-            glowTexture = Self.makeRadialGlowTexture()
-            starTexture = Self.makeSparkTexture()
+            buildAllTextures()
             setupLayers()
             setupBackground()
+            setupVFXPools()
             setupPlayerVisuals()
             setupAimVisuals()
             setupTutorialNode()
@@ -265,6 +325,91 @@ final class NovaDashScene: SKScene {
         super.didChangeSize(oldSize)
         guard glowTexture != nil else { return }
         layoutForCurrentSize()
+    }
+
+    private func buildAllTextures() {
+        glowTexture = Self.makeRadialGlowTexture()
+        starTexture = Self.makeSparkTexture()
+        ringTexture = Self.makeRingTexture()
+        beamTexture = Self.makeBeamTexture()
+        orbTexture = Self.makeOrbTexture()
+        shieldArcTexture = Self.makeShieldArcTexture()
+        bossInnerTexture = Self.makeStarSpriteTexture(
+            points: 6, outerR: 31, innerR: 20, stroke: UIColor(hex: 0xFFBE2E), fill: .clear, lineWidth: 2.6, canvasDim: 76
+        )
+
+        enemyTextures[.shard] = Self.makePolygonSpriteTexture(
+            path: Self.makeDiamondPath(rx: 13, ry: 18),
+            stroke: UIColor(hex: 0xFF4D6D),
+            fill: UIColor(hex: 0xFF4D6D, alpha: 0.28),
+            coreRadius: 4.5,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.5,
+            canvasDim: 48
+        )
+        enemyTextures[.miniShard] = Self.makePolygonSpriteTexture(
+            path: Self.makeDiamondPath(rx: 9, ry: 13),
+            stroke: UIColor(hex: 0xD946EF),
+            fill: UIColor(hex: 0xD946EF, alpha: 0.30),
+            coreRadius: 3.5,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.2,
+            canvasDim: 36
+        )
+        enemyTextures[.spinner] = Self.makePolygonSpriteTexture(
+            path: Self.makePolygonPath(sides: 6, radius: 18),
+            stroke: UIColor(hex: 0xFFAE2B),
+            fill: UIColor(hex: 0xFFAE2B, alpha: 0.25),
+            coreRadius: 5.0,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.5,
+            canvasDim: 48
+        )
+        enemyTextures[.aegis] = Self.makePolygonSpriteTexture(
+            path: Self.makePolygonPath(sides: 8, radius: 18),
+            stroke: UIColor(hex: 0x3B8BFF),
+            fill: UIColor(hex: 0x3B8BFF, alpha: 0.26),
+            coreRadius: 4.5,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.5,
+            canvasDim: 48
+        )
+        enemyTextures[.sniper] = Self.makePolygonSpriteTexture(
+            path: Self.makeTrianglePath(radius: 19),
+            stroke: UIColor(hex: 0xFF3BA7),
+            fill: UIColor(hex: 0xFF3BA7, alpha: 0.26),
+            coreRadius: 4.5,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.5,
+            canvasDim: 52
+        )
+        enemyTextures[.novaBomb] = Self.makePolygonSpriteTexture(
+            path: Self.makeStarPath(points: 8, outerR: 20, innerR: 11),
+            stroke: UIColor(hex: 0xFFD24D),
+            fill: UIColor(hex: 0xFF6B35, alpha: 0.38),
+            coreRadius: 5.5,
+            coreColor: UIColor(hex: 0xFFF3B0),
+            lineWidth: 2.5,
+            canvasDim: 52
+        )
+        enemyTextures[.splitter] = Self.makePolygonSpriteTexture(
+            path: Self.makePolygonPath(sides: 4, radius: 19),
+            stroke: UIColor(hex: 0xA855F7),
+            fill: UIColor(hex: 0xA855F7, alpha: 0.28),
+            coreRadius: 4.5,
+            coreColor: UIColor.white.withAlphaComponent(0.9),
+            lineWidth: 2.5,
+            canvasDim: 50
+        )
+        enemyTextures[.boss] = Self.makePolygonSpriteTexture(
+            path: Self.makePolygonPath(sides: 8, radius: 44),
+            stroke: UIColor(hex: 0xFF3B7F),
+            fill: UIColor(hex: 0x5B1038, alpha: 0.58),
+            coreRadius: 15.0,
+            coreColor: UIColor.white.withAlphaComponent(0.92),
+            lineWidth: 3.6,
+            canvasDim: 108
+        )
     }
 
     private func setupLayers() {
@@ -291,13 +436,13 @@ final class NovaDashScene: SKScene {
         nebulaGlow.blendMode = .add
         nebulaGlow.color = UIColor(hex: 0x162C6E)
         nebulaGlow.colorBlendFactor = 1.0
-        nebulaGlow.alpha = 0.28
-        nebulaGlow.size = CGSize(width: 560, height: 560)
+        nebulaGlow.alpha = 0.26
+        nebulaGlow.size = CGSize(width: 340, height: 340)
         bgLayer.addChild(nebulaGlow)
 
-        for _ in 0..<58 {
+        for _ in 0..<36 {
             let s = SKSpriteNode(texture: starTexture)
-            let dim = CGFloat.random(in: 2.2...6.2)
+            let dim = CGFloat.random(in: 2.2...5.4)
             s.size = CGSize(width: dim, height: dim)
             s.blendMode = .add
             let colors: [UIColor] = [
@@ -308,12 +453,12 @@ final class NovaDashScene: SKScene {
             ]
             s.color = colors.randomElement() ?? .white
             s.colorBlendFactor = 1.0
-            let baseA = CGFloat.random(in: 0.18...0.65)
+            let baseA = CGFloat.random(in: 0.20...0.60)
             s.alpha = baseA
             bgLayer.addChild(s)
             stars.append(StarSpec(
                 node: s,
-                speed: CGFloat.random(in: 6...24),
+                speed: CGFloat.random(in: 6...22),
                 phase: CGFloat.random(in: 0...(CGFloat.pi * 2)),
                 baseAlpha: baseA
             ))
@@ -321,86 +466,133 @@ final class NovaDashScene: SKScene {
 
         arenaBorder.fillColor = .clear
         arenaBorder.lineWidth = 1.5
-        arenaBorder.strokeColor = UIColor(hex: 0x38BDF8, alpha: 0.24)
+        arenaBorder.strokeColor = UIColor(hex: 0x38BDF8, alpha: 0.28)
         arenaLayer.addChild(arenaBorder)
 
-        slowMoVignette.fillColor = .clear
-        slowMoVignette.lineWidth = 10
-        slowMoVignette.strokeColor = UIColor(hex: 0x00F0FF, alpha: 0.0)
-        slowMoVignette.glowWidth = 16
-        arenaLayer.addChild(slowMoVignette)
+        slowMoOverlay.texture = glowTexture
+        slowMoOverlay.blendMode = .add
+        slowMoOverlay.color = UIColor(hex: 0x00F0FF)
+        slowMoOverlay.colorBlendFactor = 1.0
+        slowMoOverlay.alpha = 0
+        slowMoOverlay.size = CGSize(width: 320, height: 320)
+        arenaLayer.addChild(slowMoOverlay)
+    }
+
+    private func setupVFXPools() {
+        // 72 Zero-allocation pooled particles
+        for _ in 0..<72 {
+            let s = SKSpriteNode(texture: starTexture)
+            s.blendMode = .add
+            s.colorBlendFactor = 1.0
+            s.isHidden = true
+            fxFrontLayer.addChild(s)
+            particlePool.append(PooledParticle(node: s))
+        }
+
+        // 10 Zero-allocation pooled rings
+        for _ in 0..<10 {
+            let r = SKSpriteNode(texture: ringTexture)
+            r.blendMode = .add
+            r.colorBlendFactor = 1.0
+            r.isHidden = true
+            fxFrontLayer.addChild(r)
+            ringPool.append(PooledRing(node: r))
+        }
+
+        // 20 Zero-allocation pooled lightning segments
+        for _ in 0..<20 {
+            let b = SKSpriteNode(texture: beamTexture)
+            b.anchorPoint = CGPoint(x: 0, y: 0.5)
+            b.blendMode = .add
+            b.color = UIColor(hex: 0x7DF9FF)
+            b.colorBlendFactor = 1.0
+            b.isHidden = true
+            fxFrontLayer.addChild(b)
+            boltPool.append(PooledBolt(node: b))
+        }
+
+        // 10 Zero-allocation pooled floating text labels (prevents CoreText stalls!)
+        for _ in 0..<10 {
+            let l = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+            l.zPosition = 40
+            l.isHidden = true
+            fxFrontLayer.addChild(l)
+            labelPool.append(PooledLabel(node: l))
+        }
     }
 
     private func setupPlayerVisuals() {
-        trailGlowNode.lineCap = .round
-        trailGlowNode.lineJoin = .round
-        trailGlowNode.fillColor = .clear
-        trailGlowNode.blendMode = .add
-        fxBackLayer.addChild(trailGlowNode)
-
-        trailCoreNode.lineCap = .round
-        trailCoreNode.lineJoin = .round
-        trailCoreNode.fillColor = .clear
-        trailCoreNode.blendMode = .add
-        fxBackLayer.addChild(trailCoreNode)
+        for _ in 0..<16 {
+            let dot = SKSpriteNode(texture: glowTexture)
+            dot.blendMode = .add
+            dot.colorBlendFactor = 1.0
+            dot.isHidden = true
+            fxBackLayer.addChild(dot)
+            trailSprites.append(dot)
+        }
 
         playerGlow.texture = glowTexture
-        playerGlow.size = CGSize(width: 92, height: 92)
+        playerGlow.size = CGSize(width: 66, height: 66)
         playerGlow.blendMode = .add
         playerGlow.colorBlendFactor = 1.0
         playerGlow.alpha = 0.72
         playerRoot.addChild(playerGlow)
 
-        // Plasma aura (visible during lethal dash)
-        let auraPath = Self.makeCometPath(radius: 26)
-        playerAura.path = auraPath
+        playerAura.path = Self.makeCometPath(radius: 25)
         playerAura.blendMode = .add
         playerAura.lineWidth = 2.2
         playerAura.alpha = 0
         playerRoot.addChild(playerAura)
 
-        // Rotating outer halo ring
         playerRing.path = Self.makePolygonPath(sides: 4, radius: 19)
         playerRing.fillColor = .clear
         playerRing.lineWidth = 1.6
         playerRing.alpha = 0.65
         playerRoot.addChild(playerRing)
 
-        // Bright Star Core
         playerBody.path = CGPath(ellipseIn: CGRect(x: -11, y: -11, width: 22, height: 22), transform: nil)
         playerBody.lineWidth = 2.5
         playerRoot.addChild(playerBody)
 
-        // Bullet-time stamina ring
-        slowMoRing.fillColor = .clear
-        slowMoRing.lineWidth = 3.0
-        slowMoRing.lineCap = .round
-        slowMoRing.alpha = 0
-        playerRoot.addChild(slowMoRing)
+        for i in 0..<16 {
+            let angle = CGFloat.pi * 0.5 - (CGFloat(i) / 16.0) * CGFloat.pi * 2.0
+            let d = SKSpriteNode(texture: starTexture)
+            d.size = CGSize(width: 6.0, height: 6.0)
+            d.position = CGPoint(x: cos(angle) * 29, y: sin(angle) * 29)
+            d.blendMode = .add
+            d.colorBlendFactor = 1.0
+            d.alpha = 0
+            playerRoot.addChild(d)
+            slowMoDots.append(d)
+        }
 
         playerRoot.zPosition = 28
         entityLayer.addChild(playerRoot)
     }
 
     private func setupAimVisuals() {
-        aimAnchorRing.path = CGPath(ellipseIn: CGRect(x: -24, y: -24, width: 48, height: 48), transform: nil)
-        aimAnchorRing.fillColor = UIColor.white.withAlphaComponent(0.05)
-        aimAnchorRing.strokeColor = UIColor(hex: 0x00F0FF, alpha: 0.45)
-        aimAnchorRing.lineWidth = 1.8
-        aimAnchorRing.isHidden = true
-        aimLayer.addChild(aimAnchorRing)
+        aimAnchorSprite.texture = ringTexture
+        aimAnchorSprite.size = CGSize(width: 50, height: 50)
+        aimAnchorSprite.color = UIColor(hex: 0x00F0FF)
+        aimAnchorSprite.colorBlendFactor = 1.0
+        aimAnchorSprite.blendMode = .add
+        aimAnchorSprite.alpha = 0.55
+        aimAnchorSprite.isHidden = true
+        aimLayer.addChild(aimAnchorSprite)
 
-        aimTetherLine.fillColor = .clear
-        aimTetherLine.strokeColor = UIColor.white.withAlphaComponent(0.28)
-        aimTetherLine.lineWidth = 2.0
-        aimTetherLine.lineCap = .round
-        aimTetherLine.isHidden = true
-        aimLayer.addChild(aimTetherLine)
+        aimTetherSprite.texture = beamTexture
+        aimTetherSprite.anchorPoint = CGPoint(x: 0, y: 0.5)
+        aimTetherSprite.color = .white
+        aimTetherSprite.colorBlendFactor = 1.0
+        aimTetherSprite.alpha = 0.35
+        aimTetherSprite.isHidden = true
+        aimLayer.addChild(aimTetherSprite)
 
-        for _ in 0..<28 {
-            let dot = SKShapeNode(circleOfRadius: 3.4)
-            dot.strokeColor = .clear
-            dot.fillColor = UIColor(hex: 0x00F0FF)
+        for _ in 0..<26 {
+            let dot = SKSpriteNode(texture: glowTexture)
+            dot.size = CGSize(width: 12, height: 12)
+            dot.color = UIColor(hex: 0x00F0FF)
+            dot.colorBlendFactor = 1.0
             dot.blendMode = .add
             dot.isHidden = true
             aimLayer.addChild(dot)
@@ -408,10 +600,10 @@ final class NovaDashScene: SKScene {
         }
 
         for _ in 0..<2 {
-            let marker = SKShapeNode(circleOfRadius: 9)
-            marker.fillColor = .clear
-            marker.strokeColor = UIColor(hex: 0xFFBE2E)
-            marker.lineWidth = 2.2
+            let marker = SKSpriteNode(texture: ringTexture)
+            marker.size = CGSize(width: 24, height: 24)
+            marker.color = UIColor(hex: 0xFFBE2E)
+            marker.colorBlendFactor = 1.0
             marker.blendMode = .add
             marker.isHidden = true
             aimLayer.addChild(marker)
@@ -420,10 +612,11 @@ final class NovaDashScene: SKScene {
     }
 
     private func setupTutorialNode() {
-        let ring = SKShapeNode(circleOfRadius: 24)
-        ring.strokeColor = UIColor(hex: 0x00F0FF, alpha: 0.85)
-        ring.fillColor = UIColor(hex: 0x00F0FF, alpha: 0.10)
-        ring.lineWidth = 2.2
+        let ring = SKSpriteNode(texture: ringTexture)
+        ring.size = CGSize(width: 54, height: 54)
+        ring.color = UIColor(hex: 0x00F0FF)
+        ring.colorBlendFactor = 1.0
+        ring.blendMode = .add
         ring.name = "tutRing"
         tutorialNode.addChild(ring)
 
@@ -446,15 +639,14 @@ final class NovaDashScene: SKScene {
         nebulaGlow.position = CGPoint(x: size.width * 0.5, y: size.height * 0.58)
 
         let rect = arenaRect
-        let borderPath = UIBezierPath(roundedRect: rect, cornerRadius: 22).cgPath
-        arenaBorder.path = borderPath
-        slowMoVignette.path = borderPath
+        arenaBorder.path = UIBezierPath(roundedRect: rect, cornerRadius: 22).cgPath
+        slowMoOverlay.position = CGPoint(x: rect.midX, y: rect.midY)
 
         for star in stars {
             if star.node.position == .zero {
                 star.node.position = CGPoint(
-                    x: CGFloat.random(in: 0...size.width),
-                    y: CGFloat.random(in: 0...size.height)
+                    x: Self.safeRandom(0, size.width),
+                    y: Self.safeRandom(0, size.height)
                 )
             }
         }
@@ -469,7 +661,43 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    // MARK: - Public Control API (Called by GameState)
+    // MARK: - Permanent Upgrade & Perk Accessors
+
+    private func upgLevel(_ id: UpgradeID) -> Int {
+        permUpgrades[id] ?? 0
+    }
+
+    private func perkLevel(_ id: PerkID) -> Int {
+        perks[id] ?? 0
+    }
+
+    private var effectivePlayerHitRadius: CGFloat {
+        let upgScale = 1.0 + CGFloat(upgLevel(.plasmaRadius)) * 0.06
+        let heavyBonus = CGFloat(perkLevel(.heavyCore)) * 5.0
+        return (playerRadius + 10) * upgScale + heavyBonus
+    }
+
+    private var canPierceAegisShield: Bool {
+        upgLevel(.plasmaRadius) >= 5 || perkLevel(.heavyCore) > 0
+    }
+
+    private var baseDashDamage: CGFloat {
+        let permBase = 1.0 + CGFloat(upgLevel(.attackPower)) * 0.55
+        let heavyMult = 1.0 + CGFloat(perkLevel(.heavyCore)) * 0.35
+        return permBase * heavyMult
+    }
+
+    private var scoreRewardMultiplier: Double {
+        let permMult = 1.0 + Double(upgLevel(.scoreMultiplier)) * 0.18
+        let perkMult = perkLevel(.magnetSurge) > 1 ? 1.25 : 1.0
+        return currentLocation.rewardMult * permMult * perkMult
+    }
+
+    private var isPlayerDashing: Bool {
+        hypot(playerVel.x, playerVel.y) >= dashKillSpeed
+    }
+
+    // MARK: - Public Control API
 
     @MainActor
     func applyActiveSkin() {
@@ -480,78 +708,150 @@ final class NovaDashScene: SKScene {
         playerRing.strokeColor = activeSkin.secondaryUIColor
         playerAura.fillColor = activeSkin.primaryUIColor.withAlphaComponent(0.28)
         playerAura.strokeColor = activeSkin.secondaryUIColor
-        trailGlowNode.strokeColor = activeSkin.primaryUIColor.withAlphaComponent(0.45)
-        trailCoreNode.strokeColor = activeSkin.coreUIColor.withAlphaComponent(0.85)
+    }
+
+    @MainActor
+    private func loadPermanentUpgrades() {
+        permUpgrades = SaveStore.shared.upgradeLevels
+        let shieldLvl = upgLevel(.shieldArmor)
+        maxHP = 4 + (shieldLvl + 1) / 3
+        let dashLvl = upgLevel(.dashEnergy)
+        maxDashCharges = 3 + (dashLvl >= 6 ? 1 : 0) + (dashLvl >= 12 ? 1 : 0)
+    }
+
+    @MainActor
+    private func applyLocationTheme(_ loc: LocationDefinition) {
+        currentLocation = loc
+        nebulaGlow.color = loc.nebulaUIColor
+        arenaBorder.strokeColor = loc.borderUIColor
     }
 
     @MainActor
     func enterTitleMode() {
         clearAllEntities()
+        resetVFXPools()
         isTitleMode = true
         isAlive = false
         isSimPaused = false
         isAiming = false
         hideAimVisuals()
         tutorialNode.isHidden = true
-        trailPoints.removeAll()
-        trailGlowNode.path = nil
-        trailCoreNode.path = nil
-        slowMoRing.alpha = 0
-        slowMoVignette.strokeColor = UIColor(hex: 0x00F0FF, alpha: 0)
+        clearTrail()
+        hideSlowMoDots()
+        slowMoOverlay.alpha = 0
         applyActiveSkin()
+        applyLocationTheme(SaveStore.shared.selectedLocation)
 
         if size.width > 10 {
             playerPos = CGPoint(x: size.width * 0.5, y: size.height * 0.52)
             playerRoot.position = playerPos
         }
         playerRoot.alpha = 1
-        nebulaGlow.color = UIColor(hex: 0x162C6E)
     }
 
     @MainActor
-    func startNewGame() {
+    func startNewGame(locationID: Int) {
         clearAllEntities()
+        resetVFXPools()
         applyActiveSkin()
+        loadPermanentUpgrades()
+        applyLocationTheme(GameContent.location(for: locationID))
 
         isTitleMode = false
         isSimPaused = false
         isAlive = true
         isAiming = false
         hideAimVisuals()
+        clearTrail()
 
         let rect = arenaRect
         playerPos = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.32)
         playerVel = .zero
         playerRoot.position = playerPos
         playerRoot.alpha = 1
-        trailPoints.removeAll()
-        trailGlowNode.path = nil
-        trailCoreNode.path = nil
 
-        wave = 1
+        stage = 1
         score = 0
+        bankedScore = 0
+        runDust = 0
+        bankedDust = 0
+        kills = 0
+        bankedKills = 0
         combo = 0
         maxCombo = 0
         comboTimer = 0
-        kills = 0
-        runDust = 0
-        maxHP = 4
-        hp = 4
-        maxDashCharges = 3
-        dashCharge = 3.0
+        hp = maxHP
+        dashCharge = CGFloat(maxDashCharges)
         invulnTimer = 0
         slowMoStamina = 1.0
         worldTimeScale = 1.0
         hitStopTimer = 0
         shakeStrength = 0
         perks = [:]
-        waveClearPending = false
-        waveTransitionTriggered = false
-        waveDelayTimer = 0
-        vampiricUsedThisWave = false
+        stageClearPending = false
+        stageTransitionTriggered = false
+        stageDelayTimer = 0
+        vampiricUsedThisStage = false
+        autosaveAccumulator = 0
 
         syncHUD(force: true)
-        startWave(1)
+        startStage(1)
+    }
+
+    @MainActor
+    func resumeFromSnapshot(_ snap: SavedRunSnapshot) {
+        clearAllEntities()
+        resetVFXPools()
+        applyActiveSkin()
+        loadPermanentUpgrades()
+        applyLocationTheme(GameContent.location(for: snap.locationID))
+
+        isTitleMode = false
+        isSimPaused = false
+        isAlive = true
+        isAiming = false
+        hideAimVisuals()
+        clearTrail()
+
+        let rect = arenaRect
+        playerPos = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.32)
+        playerVel = .zero
+        playerRoot.position = playerPos
+        playerRoot.alpha = 1
+
+        var restoredPerks: [PerkID: Int] = [:]
+        for (raw, lvl) in snap.activePerks {
+            if let pid = PerkID(rawValue: raw), lvl > 0 {
+                restoredPerks[pid] = lvl
+            }
+        }
+        perks = restoredPerks
+        maxHP = max(maxHP, snap.maxHP)
+        hp = max(1, min(maxHP, snap.hp))
+
+        score = snap.runScore
+        bankedScore = snap.runScore
+        runDust = snap.runDust
+        bankedDust = snap.runDust
+        kills = snap.kills
+        bankedKills = snap.kills
+        maxCombo = snap.maxCombo
+        combo = 0
+        comboTimer = 0
+        dashCharge = min(CGFloat(maxDashCharges), max(1.0, CGFloat(snap.dashCharge)))
+        invulnTimer = 0.8
+        slowMoStamina = 1.0
+        worldTimeScale = 1.0
+        hitStopTimer = 0
+        shakeStrength = 0
+        stageClearPending = false
+        stageTransitionTriggered = false
+        stageDelayTimer = 0
+        vampiricUsedThisStage = false
+        autosaveAccumulator = 0
+
+        syncHUD(force: true)
+        startStage(max(1, min(currentLocation.stagesCount, snap.stage)))
     }
 
     func setSimulationPaused(_ paused: Bool) {
@@ -574,57 +874,73 @@ final class NovaDashScene: SKScene {
 
         isSimPaused = false
         syncHUD(force: true)
-        startWave(wave + 1)
+        startStage(stage + 1)
     }
-
-    // MARK: - Perk Accessors
-
-    private func perkLevel(_ id: PerkID) -> Int {
-        perks[id] ?? 0
-    }
-
-    private var effectivePlayerHitRadius: CGFloat {
-        let heavy = perkLevel(.heavyCore)
-        return playerRadius + 10 + CGFloat(heavy) * 5.0
-    }
-
-    private var baseDashDamage: CGFloat {
-        return 1.0 + CGFloat(perkLevel(.heavyCore))
-    }
-
-    private var isPlayerDashing: Bool {
-        let spd = hypot(playerVel.x, playerVel.y)
-        return spd >= dashKillSpeed
-    }
-
-    // MARK: - Wave Management
 
     @MainActor
-    private func startWave(_ waveNumber: Int) {
-        wave = waveNumber
-        waveClearPending = false
-        waveTransitionTriggered = false
-        vampiricUsedThisWave = false
-        let spec = GameContent.generateWave(waveNumber)
+    func saveProgressNow() {
+        flushLiveBank()
+        guard isAlive, !isTitleMode else { return }
+        var rawPerks: [String: Int] = [:]
+        for (k, v) in perks where v > 0 {
+            rawPerks[k.rawValue] = v
+        }
+        let snap = SavedRunSnapshot(
+            locationID: currentLocation.id,
+            stage: stage,
+            runScore: score,
+            runDust: runDust,
+            hp: hp,
+            maxHP: maxHP,
+            kills: kills,
+            maxCombo: maxCombo,
+            dashCharge: Double(dashCharge),
+            activePerks: rawPerks,
+            savedAt: Date().timeIntervalSince1970
+        )
+        SaveStore.shared.saveRunSnapshot(snap)
+    }
+
+    @MainActor
+    private func flushLiveBank() {
+        let dScore = max(0, score - bankedScore)
+        let dDust = max(0, runDust - bankedDust)
+        let dKills = max(0, kills - bankedKills)
+        guard dScore > 0 || dDust > 0 || dKills > 0 || maxCombo > 0 else { return }
+        bankedScore = score
+        bankedDust = runDust
+        bankedKills = kills
+        SaveStore.shared.bankIncremental(points: dScore, dust: dDust, kills: dKills, combo: maxCombo)
+    }
+
+    // MARK: - Stage Management
+
+    @MainActor
+    private func startStage(_ stageNumber: Int) {
+        stage = stageNumber
+        stageClearPending = false
+        stageTransitionTriggered = false
+        vampiricUsedThisStage = false
+        let spec = GameContent.generateStage(locationID: currentLocation.id, stage: stageNumber)
 
         if spec.isBoss {
-            nebulaGlow.color = UIColor(hex: 0x5B1038)
+            nebulaGlow.color = UIColor(hex: 0x6B1036)
             SoundEngine.shared.playBossAlert()
             HapticManager.shared.bossAlert()
             gameState?.presentWaveBanner(
-                subtitle: "ОПАСНОСТЬ • ВОЛНА \(waveNumber)",
-                title: spec.bossName,
+                subtitle: "БОСС ЛОКАЦИИ \(currentLocation.id) • ЭТАП \(stageNumber)/\(currentLocation.stagesCount)",
+                title: currentLocation.bossName,
                 isBoss: true
             )
             gameState?.showBossBar = true
-            gameState?.bossName = spec.bossName
+            gameState?.bossName = currentLocation.bossName
             gameState?.bossHPFraction = 1.0
         } else {
-            nebulaGlow.color = UIColor(hex: 0x162C6E)
+            nebulaGlow.color = currentLocation.nebulaUIColor
             gameState?.showBossBar = false
             gameState?.presentWaveBanner(
-                subtitle: waveNumber == 1 ? "ПРИГОТОВЬСЯ" : "СЛЕДУЮЩАЯ ВОЛНА",
-                title: "ВОЛНА \(waveNumber)",
+                subtitle: "\(currentLocation.name.uppercased())",
+                title: "ЭТАП \(stageNumber) / \(currentLocation.stagesCount)",
                 isBoss: false
             )
         }
@@ -633,134 +949,92 @@ final class NovaDashScene: SKScene {
             spawnEnemy(kind: item.kind, bossTier: item.bossTier)
         }
 
-        if waveNumber == 1 && !SaveStore.shared.tutorialDone {
+        if currentLocation.id == 1 && stageNumber == 1 && !SaveStore.shared.tutorialDone {
             tutorialNode.isHidden = false
             tutorialNode.position = CGPoint(x: playerPos.x, y: playerPos.y - 36)
         }
 
+        saveProgressNow()
         syncHUD(force: true)
     }
 
     private func pickSafeSpawnPoint(minDistFromPlayer: CGFloat = 120, preferTop: Bool = false) -> CGPoint {
         let rect = arenaRect.insetBy(dx: 34, dy: 38)
+        let xLo = min(rect.minX, rect.maxX)
+        let xHi = max(rect.minX, rect.maxX)
+        let yLo = min(rect.minY, rect.maxY)
+        let yHi = max(rect.minY, rect.maxY)
+        let topLo = min(rect.midY, max(yLo, yHi - 12))
+        let topHi = max(topLo, yHi - 12)
+
         for _ in 0..<24 {
-            let x = CGFloat.random(in: rect.minX...rect.maxX)
-            let yRange: ClosedRange<CGFloat> = preferTop
-                ? (rect.midY...(rect.maxY - 12))
-                : (rect.minY...rect.maxY)
-            let y = CGFloat.random(in: yRange)
+            let x = Self.safeRandom(xLo, xHi)
+            let y = preferTop ? Self.safeRandom(topLo, topHi) : Self.safeRandom(yLo, yHi)
             let candidate = CGPoint(x: x, y: y)
             if hypot(candidate.x - playerPos.x, candidate.y - playerPos.y) >= minDistFromPlayer {
                 return candidate
             }
         }
-        return CGPoint(x: rect.midX, y: rect.maxY - 40)
+        return CGPoint(x: rect.midX, y: max(yLo, yHi - 40))
     }
 
     private func spawnEnemy(kind: EnemyKind, at customPos: CGPoint? = nil, bossTier: Int = 1) {
         let pos = customPos ?? pickSafeSpawnPoint(
-            minDistFromPlayer: kind == .boss ? 150 : 120,
-            preferTop: kind == .boss || wave == 1
+            minDistFromPlayer: kind == .boss ? 150 : 118,
+            preferTop: kind == .boss || stage == 1
         )
-        let scaleHP = 1.0 + CGFloat(max(0, wave - 4)) * 0.14
+        let hpMult = CGFloat(currentLocation.enemyHPMult) * (1.0 + CGFloat(stage - 1) * 0.14)
 
         let radius: CGFloat
         let hpVal: CGFloat
-        let strokeCol: UIColor
-        let fillCol: UIColor
-        let shapePath: CGPath
+        let strokeCol = defaultEnemyStroke(kind)
 
         switch kind {
         case .shard:
             radius = 15
-            hpVal = max(1, floor(1.0 * scaleHP))
-            strokeCol = UIColor(hex: 0xFF4D6D)
-            fillCol = UIColor(hex: 0xFF4D6D, alpha: 0.25)
-            shapePath = Self.makeDiamondPath(rx: 13, ry: 18)
-
+            hpVal = max(1, (1.0 * hpMult).rounded())
         case .miniShard:
             radius = 11
-            hpVal = 1
-            strokeCol = UIColor(hex: 0xD946EF)
-            fillCol = UIColor(hex: 0xD946EF, alpha: 0.28)
-            shapePath = Self.makeDiamondPath(rx: 9, ry: 13)
-
+            hpVal = max(1, (0.65 * hpMult).rounded())
         case .spinner:
             radius = 18
-            hpVal = max(2, floor(2.0 * scaleHP))
-            strokeCol = UIColor(hex: 0xFFAE2B)
-            fillCol = UIColor(hex: 0xFFAE2B, alpha: 0.22)
-            shapePath = Self.makePolygonPath(sides: 6, radius: 18)
-
+            hpVal = max(2, (2.0 * hpMult).rounded())
         case .aegis:
             radius = 19
-            hpVal = max(2, floor(2.0 * scaleHP))
-            strokeCol = UIColor(hex: 0x3B8BFF)
-            fillCol = UIColor(hex: 0x3B8BFF, alpha: 0.24)
-            shapePath = Self.makePolygonPath(sides: 8, radius: 18)
-
+            hpVal = max(2, (2.2 * hpMult).rounded())
         case .sniper:
             radius = 17
-            hpVal = max(2, floor(1.8 * scaleHP))
-            strokeCol = UIColor(hex: 0xFF3BA7)
-            fillCol = UIColor(hex: 0xFF3BA7, alpha: 0.24)
-            shapePath = Self.makeTrianglePath(radius: 19)
-
+            hpVal = max(2, (1.9 * hpMult).rounded())
         case .novaBomb:
             radius = 19
             hpVal = 1
-            strokeCol = UIColor(hex: 0xFFD24D)
-            fillCol = UIColor(hex: 0xFF6B35, alpha: 0.34)
-            shapePath = Self.makeStarPath(points: 8, outerR: 20, innerR: 11)
-
         case .splitter:
             radius = 18
-            hpVal = max(2, floor(2.0 * scaleHP))
-            strokeCol = UIColor(hex: 0xA855F7)
-            fillCol = UIColor(hex: 0xA855F7, alpha: 0.26)
-            shapePath = Self.makePolygonPath(sides: 4, radius: 19)
-
+            hpVal = max(2, (2.1 * hpMult).rounded())
         case .boss:
             radius = 44
-            hpVal = CGFloat(18 + (bossTier - 1) * 14)
-            strokeCol = UIColor(hex: 0xFF3B7F)
-            fillCol = UIColor(hex: 0x5B1038, alpha: 0.55)
-            shapePath = Self.makePolygonPath(sides: 8, radius: 44)
+            hpVal = max(18, (20.0 * CGFloat(currentLocation.enemyHPMult)).rounded())
         }
 
         let root = SKNode()
         root.position = pos
         root.zPosition = kind == .boss ? 24 : 22
 
+        // Trimmed additive halo for crisp OLED glow with minimal GPU fill-rate cost
         let glow = SKSpriteNode(texture: glowTexture)
-        glow.size = CGSize(width: radius * 4.4, height: radius * 4.4)
+        let glowDim = radius * (kind == .boss ? 2.8 : 2.6)
+        glow.size = CGSize(width: glowDim, height: glowDim)
         glow.color = strokeCol
         glow.colorBlendFactor = 1.0
         glow.blendMode = .add
-        glow.alpha = 0.48
+        glow.alpha = 0.42
         root.addChild(glow)
 
-        let body = SKShapeNode(path: shapePath)
-        body.fillColor = fillCol
-        body.strokeColor = strokeCol
-        body.lineWidth = kind == .boss ? 3.5 : 2.3
-        body.lineJoin = .round
+        let tex = enemyTextures[kind] ?? starTexture!
+        let body = SKSpriteNode(texture: tex)
+        body.color = .white
+        body.colorBlendFactor = 0.0
         root.addChild(body)
-
-        // Inner bright core
-        let core = SKShapeNode(circleOfRadius: kind == .boss ? 16 : 4.5)
-        core.fillColor = kind == .novaBomb ? UIColor(hex: 0xFFF3B0) : UIColor.white.withAlphaComponent(0.85)
-        core.strokeColor = .clear
-        body.addChild(core)
-
-        if kind == .boss {
-            let innerPoly = SKShapeNode(path: Self.makeStarPath(points: 6, outerR: 31, innerR: 20))
-            innerPoly.fillColor = .clear
-            innerPoly.strokeColor = UIColor(hex: 0xFFBE2E, alpha: 0.85)
-            innerPoly.lineWidth = 2.4
-            innerPoly.name = "bossInner"
-            body.addChild(innerPoly)
-        }
 
         let entity = EnemyEntity(
             kind: kind,
@@ -768,22 +1042,28 @@ final class NovaDashScene: SKScene {
             radius: radius,
             hp: hpVal,
             rootNode: root,
-            bodyShape: body,
+            bodySprite: body,
             glowSprite: glow
         )
         entity.bossTier = bossTier
-        entity.shieldAngle = CGFloat.random(in: 0...(CGFloat.pi * 2))
-        entity.attackTimer = CGFloat.random(in: 1.2...2.3)
+        entity.shieldAngle = Self.safeRandom(0, CGFloat.pi * 2)
+        entity.attackTimer = Self.safeRandom(1.1, 2.2)
+
+        if kind == .boss {
+            let inner = SKSpriteNode(texture: bossInnerTexture)
+            root.addChild(inner)
+            entity.innerSprite = inner
+        }
 
         if kind == .miniShard {
             entity.spawnTimer = 0.0
         } else {
-            // Warp-in telegraph ring
-            let ring = SKShapeNode(circleOfRadius: radius * 1.9)
-            ring.fillColor = .clear
-            ring.strokeColor = strokeCol.withAlphaComponent(0.75)
-            ring.lineWidth = 2.0
+            let ring = SKSpriteNode(texture: ringTexture)
+            ring.size = CGSize(width: radius * 3.4, height: radius * 3.4)
+            ring.color = strokeCol
+            ring.colorBlendFactor = 1.0
             ring.blendMode = .add
+            ring.alpha = 0.78
             root.addChild(ring)
             entity.spawnRing = ring
             body.alpha = 0.15
@@ -791,42 +1071,37 @@ final class NovaDashScene: SKScene {
         }
 
         if kind == .aegis {
-            let arc = UIBezierPath(
-                arcCenter: .zero,
-                radius: radius + 7,
-                startAngle: -1.31,
-                endAngle: 1.31,
-                clockwise: true
-            )
-            let shield = SKShapeNode(path: arc.cgPath)
-            shield.strokeColor = UIColor(hex: 0xFFD24D)
-            shield.lineWidth = 4.2
-            shield.lineCap = .round
-            shield.glowWidth = 3.0
+            let shield = SKSpriteNode(texture: shieldArcTexture)
             shield.zRotation = entity.shieldAngle
             root.addChild(shield)
-            entity.shieldNode = shield
+            entity.shieldSprite = shield
         }
 
         if kind == .sniper {
-            let line = SKShapeNode()
-            line.strokeColor = UIColor(hex: 0xFF3BA7, alpha: 0.5)
-            line.lineWidth = 1.6
-            line.blendMode = .add
-            line.zPosition = 18
-            fxFrontLayer.addChild(line)
-            entity.laserLine = line
+            let beam = SKSpriteNode(texture: beamTexture)
+            beam.anchorPoint = CGPoint(x: 0, y: 0.5)
+            beam.size = CGSize(width: 900, height: 2.0)
+            beam.color = UIColor(hex: 0xFF3BA7)
+            beam.colorBlendFactor = 1.0
+            beam.blendMode = .add
+            beam.zPosition = 18
+            beam.isHidden = true
+            fxFrontLayer.addChild(beam)
+            entity.laserSprite = beam
         }
 
         if kind == .boss {
             for _ in 0..<4 {
-                let l = SKShapeNode()
-                l.strokeColor = UIColor(hex: 0xFF4D6D, alpha: 0)
-                l.lineWidth = 2.0
-                l.blendMode = .add
-                l.zPosition = 18
-                fxFrontLayer.addChild(l)
-                entity.bossLaserNodes.append(l)
+                let beam = SKSpriteNode(texture: beamTexture)
+                beam.anchorPoint = CGPoint(x: 0, y: 0.5)
+                beam.size = CGSize(width: 900, height: 2.5)
+                beam.color = UIColor(hex: 0xFF4D6D)
+                beam.colorBlendFactor = 1.0
+                beam.blendMode = .add
+                beam.zPosition = 18
+                beam.isHidden = true
+                fxFrontLayer.addChild(beam)
+                entity.bossLaserSprites.append(beam)
             }
         }
 
@@ -834,7 +1109,7 @@ final class NovaDashScene: SKScene {
         enemies.append(entity)
     }
 
-    // MARK: - Touch Controls (Slingshot Bullet-Time)
+    // MARK: - Touch Controls
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isTitleMode, !isSimPaused, isAlive, let touch = touches.first else { return }
@@ -845,10 +1120,8 @@ final class NovaDashScene: SKScene {
         aimTouchStart = loc
         aimTouchCurrent = loc
 
-        Task { @MainActor in
-            HapticManager.shared.aimStart()
-            SoundEngine.shared.playSlowMoEnter()
-        }
+        HapticManager.shared.aimStart()
+        SoundEngine.shared.playSlowMoEnter()
         updateAimVisuals()
     }
 
@@ -904,17 +1177,13 @@ final class NovaDashScene: SKScene {
 
         if !tutorialNode.isHidden {
             tutorialNode.isHidden = true
-            Task { @MainActor in
-                SaveStore.shared.tutorialDone = true
-            }
+            SaveStore.shared.tutorialDone = true
         }
 
-        // Launch particles & ring
-        spawnBurst(at: playerPos, color: activeSkin.primaryUIColor, count: 14, speedRange: 90...280)
-        spawnRing(at: playerPos, color: activeSkin.secondaryUIColor, startR: 12, endR: 54, duration: 0.24)
-        addShake(5.5)
+        spawnBurst(at: playerPos, color: activeSkin.primaryUIColor, count: 8, speedRange: 90...250)
+        spawnRing(at: playerPos, color: activeSkin.secondaryUIColor, startR: 12, endR: 52, duration: 0.22)
+        addShake(5.0)
 
-        // Homing Sparks perk
         let sparksLvl = perkLevel(.homingSparks)
         if sparksLvl > 0 {
             let sparkCount = 1 + sparksLvl
@@ -925,16 +1194,14 @@ final class NovaDashScene: SKScene {
             }
         }
 
-        Task { @MainActor in
-            HapticManager.shared.dashLaunch(power: aim.pullRatio)
-            SoundEngine.shared.playDash()
-        }
+        HapticManager.shared.dashLaunch(power: aim.pullRatio)
+        SoundEngine.shared.playDash()
         syncHUD(force: true)
     }
 
     private func hideAimVisuals() {
-        aimAnchorRing.isHidden = true
-        aimTetherLine.isHidden = true
+        aimAnchorSprite.isHidden = true
+        aimTetherSprite.isHidden = true
         for dot in aimDotPool { dot.isHidden = true }
         for marker in aimBounceMarkers { marker.isHidden = true }
     }
@@ -943,26 +1210,32 @@ final class NovaDashScene: SKScene {
         let aim = computeAimVector()
         let inCancel = aim.rawDist < minCancelDistance
 
-        aimAnchorRing.isHidden = false
-        aimAnchorRing.position = aimTouchStart
-        aimAnchorRing.strokeColor = inCancel
-            ? UIColor.white.withAlphaComponent(0.28)
-            : activeSkin.primaryUIColor.withAlphaComponent(0.55)
+        aimAnchorSprite.isHidden = false
+        aimAnchorSprite.position = aimTouchStart
+        aimAnchorSprite.color = inCancel ? .white : activeSkin.primaryUIColor
+        aimAnchorSprite.alpha = inCancel ? 0.25 : 0.65
 
-        let tetherPath = CGMutablePath()
-        tetherPath.move(to: aimTouchStart)
-        tetherPath.addLine(to: aimTouchCurrent)
-        aimTetherLine.path = tetherPath
-        aimTetherLine.isHidden = inCancel
+        if inCancel {
+            aimTetherSprite.isHidden = true
+        } else {
+            let tdx = aimTouchCurrent.x - aimTouchStart.x
+            let tdy = aimTouchCurrent.y - aimTouchStart.y
+            let tLen = hypot(tdx, tdy)
+            aimTetherSprite.position = aimTouchStart
+            aimTetherSprite.zRotation = atan2(tdy, tdx)
+            aimTetherSprite.size = CGSize(width: tLen, height: 2.4)
+            aimTetherSprite.isHidden = false
+        }
 
         for dot in aimDotPool { dot.isHidden = true }
         for marker in aimBounceMarkers { marker.isHidden = true }
         guard !inCancel else { return }
 
-        // Raycast trajectory with wall ricochets
-        let maxBounces = perkLevel(.chronoFocus) > 0 ? 2 : 1
-        let maxLength: CGFloat = (260 + aim.pullRatio * 220) + CGFloat(perkLevel(.chronoFocus)) * 90
-        let stepSpacing: CGFloat = 20
+        let hasTwoBounces = perkLevel(.chronoFocus) > 0 || upgLevel(.chronoCore) >= 3
+        let maxBounces = hasTwoBounces ? 2 : 1
+        let chronoExtra = CGFloat(perkLevel(.chronoFocus)) * 90 + CGFloat(upgLevel(.chronoCore)) * 18
+        let maxLength: CGFloat = (260 + aim.pullRatio * 220) + chronoExtra
+        let stepSpacing: CGFloat = 21
 
         let bounds = arenaRect.insetBy(dx: playerRadius, dy: playerRadius)
         var cur = playerPos
@@ -973,25 +1246,27 @@ final class NovaDashScene: SKScene {
         var dotIndex = 0
         var distAccum: CGFloat = stepSpacing * 0.7
 
-        while remaining > 2 && dotIndex < aimDotPool.count {
+        var guardSteps = 0
+        while remaining > 2 && dotIndex < aimDotPool.count && guardSteps < 8 {
+            guardSteps += 1
             var tMin = remaining
             var hitX = false
             var hitY = false
 
             if vx > 0.0001 {
                 let tx = (bounds.maxX - cur.x) / vx
-                if tx > 0 && tx < tMin { tMin = tx; hitX = true; hitY = false }
+                if tx > 0.01 && tx < tMin { tMin = tx; hitX = true; hitY = false }
             } else if vx < -0.0001 {
                 let tx = (bounds.minX - cur.x) / vx
-                if tx > 0 && tx < tMin { tMin = tx; hitX = true; hitY = false }
+                if tx > 0.01 && tx < tMin { tMin = tx; hitX = true; hitY = false }
             }
 
             if vy > 0.0001 {
                 let ty = (bounds.maxY - cur.y) / vy
-                if ty > 0 && ty < tMin { tMin = ty; hitX = false; hitY = true }
+                if ty > 0.01 && ty < tMin { tMin = ty; hitX = false; hitY = true }
             } else if vy < -0.0001 {
                 let ty = (bounds.minY - cur.y) / vy
-                if ty > 0 && ty < tMin { tMin = ty; hitX = false; hitY = true }
+                if ty > 0.01 && ty < tMin { tMin = ty; hitX = false; hitY = true }
             }
 
             var d = distAccum
@@ -1001,10 +1276,10 @@ final class NovaDashScene: SKScene {
                 let dot = aimDotPool[dotIndex]
                 dot.position = CGPoint(x: px, y: py)
                 let progress = CGFloat(dotIndex) / CGFloat(aimDotPool.count)
-                let scale = max(0.45, 1.12 - progress * 0.65)
+                let scale = max(0.42, 1.06 - progress * 0.58)
                 dot.setScale(scale)
-                dot.alpha = max(0.22, 0.95 - progress * 0.7)
-                dot.fillColor = bouncesUsed > 0 ? activeSkin.secondaryUIColor : activeSkin.primaryUIColor
+                dot.alpha = max(0.24, 0.95 - progress * 0.68)
+                dot.color = bouncesUsed > 0 ? activeSkin.secondaryUIColor : activeSkin.primaryUIColor
                 dot.isHidden = false
                 dotIndex += 1
                 d += stepSpacing
@@ -1052,19 +1327,19 @@ final class NovaDashScene: SKScene {
             return
         }
 
-        // Camera shake decay
         updateCamera(dt: rawDt)
+        updateVFXPools(dt: rawDt)
 
-        // Hit-stop micro freeze
         if hitStopTimer > 0 {
             hitStopTimer -= rawDt
             return
         }
 
-        // Bullet-time calculation
-        let chronoLvl = perkLevel(.chronoFocus)
-        let targetSlowScale: CGFloat = max(0.06, 0.14 - CGFloat(chronoLvl) * 0.03)
-        let drainRate: CGFloat = max(0.18, 0.36 - CGFloat(chronoLvl) * 0.06)
+        let chronoPerk = perkLevel(.chronoFocus)
+        let chronoUpg = upgLevel(.chronoCore)
+        let targetSlowScale: CGFloat = max(0.055, 0.14 - CGFloat(chronoPerk) * 0.025 - CGFloat(chronoUpg) * 0.005)
+        let drainFactor: CGFloat = 1.0 / (1.0 + CGFloat(chronoUpg) * 0.10 + CGFloat(chronoPerk) * 0.25)
+        let drainRate: CGFloat = max(0.11, 0.36 * drainFactor)
 
         if isAiming && slowMoStamina > 0.02 {
             slowMoStamina = max(0, slowMoStamina - rawDt * drainRate)
@@ -1076,10 +1351,10 @@ final class NovaDashScene: SKScene {
 
         let simDt = rawDt * worldTimeScale
 
-        // Slow-mo UI cues
         let slowFactor = max(0, min(1, (1.0 - worldTimeScale) / 0.86))
-        slowMoVignette.strokeColor = activeSkin.primaryUIColor.withAlphaComponent(slowFactor * 0.26)
-        updateSlowMoRing(visible: isAiming && slowMoStamina < 0.995)
+        slowMoOverlay.color = activeSkin.primaryUIColor
+        slowMoOverlay.alpha = slowFactor * 0.13
+        updateSlowMoDots(visible: isAiming && slowMoStamina < 0.995)
 
         if isAiming {
             updateAimVisuals()
@@ -1093,18 +1368,23 @@ final class NovaDashScene: SKScene {
             }
         }
 
-        // Core gameplay updates
         updatePlayer(simDt: simDt, realDt: rawDt)
         updateBladeEmbers(dt: simDt)
         updateEnemies(dt: simDt)
         updateProjectiles(dt: simDt)
         updateDust(dt: simDt)
-        checkWaveProgression(dt: rawDt)
+        checkStageProgression(dt: rawDt)
 
         hudSyncAccumulator += rawDt
-        if hudSyncAccumulator >= 0.06 {
+        if hudSyncAccumulator >= 0.10 {
             hudSyncAccumulator = 0
             syncHUD(force: false)
+        }
+
+        autosaveAccumulator += rawDt
+        if autosaveAccumulator >= 4.0 {
+            autosaveAccumulator = 0
+            saveProgressNow()
         }
     }
 
@@ -1117,11 +1397,8 @@ final class NovaDashScene: SKScene {
         playerRing.zRotation += dt * 1.4
         playerAura.alpha = 0
 
-        trailPoints.append(playerPos)
-        if trailPoints.count > 22 {
-            trailPoints.removeFirst()
-        }
-        renderTrail(widthScale: 0.72)
+        appendTrailPoint(playerPos, maxCount: 16)
+        renderSpriteTrail(scaleMult: 0.72)
     }
 
     private func updateStars(dt: CGFloat) {
@@ -1131,17 +1408,17 @@ final class NovaDashScene: SKScene {
             p.y -= star.speed * dt
             if p.y < -8 {
                 p.y = size.height + 8
-                p.x = CGFloat.random(in: 0...size.width)
+                p.x = Self.safeRandom(0, size.width)
             }
             star.node.position = p
-            let twinkle = 0.72 + 0.28 * sin(elapsedRealTime * 2.3 + star.phase)
+            let twinkle = 0.74 + 0.26 * sin(elapsedRealTime * 2.1 + star.phase)
             star.node.alpha = star.baseAlpha * twinkle
         }
     }
 
     private func updateCamera(dt: CGFloat) {
         let baseCenter = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-        if shakeStrength > 0.2 {
+        if shakeStrength > 0.25 {
             let ox = CGFloat.random(in: -shakeStrength...shakeStrength)
             let oy = CGFloat.random(in: -shakeStrength...shakeStrength)
             worldCamera.position = CGPoint(x: baseCenter.x + ox, y: baseCenter.y + oy)
@@ -1152,24 +1429,145 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    private func updateSlowMoRing(visible: Bool) {
+    private func hideSlowMoDots() {
+        for d in slowMoDots { d.alpha = 0 }
+    }
+
+    private func updateSlowMoDots(visible: Bool) {
         if !visible {
-            slowMoRing.alpha = max(0, slowMoRing.alpha - 0.15)
+            for d in slowMoDots {
+                if d.alpha > 0 { d.alpha = max(0, d.alpha - 0.16) }
+            }
             return
         }
-        slowMoRing.alpha = 0.85
-        let endAngle = CGFloat.pi * 0.5 - slowMoStamina * CGFloat.pi * 2.0
-        let arc = UIBezierPath(
-            arcCenter: .zero,
-            radius: 28,
-            startAngle: CGFloat.pi * 0.5,
-            endAngle: endAngle,
-            clockwise: false
-        )
-        slowMoRing.path = arc.cgPath
-        slowMoRing.strokeColor = slowMoStamina < 0.28
-            ? UIColor(hex: 0xFF4769)
-            : activeSkin.primaryUIColor
+        let litCount = Int(ceil(slowMoStamina * CGFloat(slowMoDots.count)))
+        let dotCol = slowMoStamina < 0.28 ? UIColor(hex: 0xFF4769) : activeSkin.primaryUIColor
+        for (idx, d) in slowMoDots.enumerated() {
+            d.color = dotCol
+            d.alpha = idx < litCount ? 0.90 : 0.12
+        }
+    }
+
+    // MARK: - Zero-Allocation Pooled VFX Loop
+
+    private func resetVFXPools() {
+        for i in 0..<particlePool.count {
+            particlePool[i].active = false
+            particlePool[i].node.isHidden = true
+        }
+        for i in 0..<ringPool.count {
+            ringPool[i].active = false
+            ringPool[i].node.isHidden = true
+        }
+        for i in 0..<boltPool.count {
+            boltPool[i].active = false
+            boltPool[i].node.isHidden = true
+        }
+        for i in 0..<labelPool.count {
+            labelPool[i].active = false
+            labelPool[i].node.isHidden = true
+        }
+    }
+
+    private func updateVFXPools(dt: CGFloat) {
+        let drag = exp(-4.8 * dt)
+        for i in 0..<particlePool.count where particlePool[i].active {
+            particlePool[i].life -= dt
+            if particlePool[i].life <= 0 {
+                particlePool[i].active = false
+                particlePool[i].node.isHidden = true
+                continue
+            }
+            particlePool[i].pos.x += particlePool[i].vx * dt
+            particlePool[i].pos.y += particlePool[i].vy * dt
+            particlePool[i].vx *= drag
+            particlePool[i].vy *= drag
+            let frac = particlePool[i].life / particlePool[i].maxLife
+            let n = particlePool[i].node
+            n.position = particlePool[i].pos
+            n.alpha = frac
+            let dim = max(2.0, particlePool[i].baseSize * (0.25 + frac * 0.75))
+            n.size = CGSize(width: dim, height: dim)
+        }
+
+        for i in 0..<ringPool.count where ringPool[i].active {
+            ringPool[i].life -= dt
+            if ringPool[i].life <= 0 {
+                ringPool[i].active = false
+                ringPool[i].node.isHidden = true
+                continue
+            }
+            let t = 1.0 - (ringPool[i].life / ringPool[i].maxLife)
+            let eased = 1.0 - (1.0 - t) * (1.0 - t)
+            let dim = ringPool[i].startSize + (ringPool[i].endSize - ringPool[i].startSize) * eased
+            let n = ringPool[i].node
+            n.size = CGSize(width: dim, height: dim)
+            n.alpha = (1.0 - t) * 0.88
+        }
+
+        for i in 0..<boltPool.count where boltPool[i].active {
+            boltPool[i].life -= dt
+            if boltPool[i].life <= 0 {
+                boltPool[i].active = false
+                boltPool[i].node.isHidden = true
+                continue
+            }
+            boltPool[i].node.alpha = boltPool[i].life / boltPool[i].maxLife
+        }
+
+        for i in 0..<labelPool.count where labelPool[i].active {
+            labelPool[i].life -= dt
+            if labelPool[i].life <= 0 {
+                labelPool[i].active = false
+                labelPool[i].node.isHidden = true
+                continue
+            }
+            let t = 1.0 - (labelPool[i].life / labelPool[i].maxLife)
+            let eased = 1.0 - (1.0 - t) * (1.0 - t)
+            let n = labelPool[i].node
+            n.position.y = labelPool[i].startY + eased * 32.0
+            n.alpha = t < 0.48 ? 1.0 : max(0, (1.0 - t) / 0.52)
+        }
+    }
+
+    // MARK: - Sprite Trail
+
+    private func clearTrail() {
+        trailPoints.removeAll()
+        for s in trailSprites { s.isHidden = true }
+    }
+
+    private func appendTrailPoint(_ pt: CGPoint, maxCount: Int) {
+        if let last = trailPoints.last {
+            if hypot(pt.x - last.x, pt.y - last.y) >= 3.5 {
+                trailPoints.append(pt)
+            } else if !trailPoints.isEmpty {
+                trailPoints.removeFirst()
+            }
+        } else {
+            trailPoints.append(pt)
+        }
+        while trailPoints.count > min(maxCount, trailSprites.count) {
+            trailPoints.removeFirst()
+        }
+    }
+
+    private func renderSpriteTrail(scaleMult: CGFloat) {
+        let count = trailPoints.count
+        for i in 0..<trailSprites.count {
+            let sprite = trailSprites[i]
+            if i >= count {
+                sprite.isHidden = true
+                continue
+            }
+            let frac = CGFloat(i + 1) / CGFloat(max(1, count))
+            sprite.position = trailPoints[i]
+            let dim = (7.0 + frac * 21.0) * scaleMult
+            sprite.size = CGSize(width: dim, height: dim)
+            sprite.alpha = frac * 0.54
+            sprite.color = frac > 0.55 ? activeSkin.primaryUIColor : activeSkin.accentUIColor
+            sprite.isHidden = false
+        }
     }
 
     // MARK: - Player Simulation
@@ -1177,12 +1575,12 @@ final class NovaDashScene: SKScene {
     private func updatePlayer(simDt: CGFloat, realDt: CGFloat) {
         guard isAlive else { return }
 
-        // Recharge dashes smoothly
         let magnetLvl = perkLevel(.magnetSurge)
-        let rechargeRate: CGFloat = 0.62 * (1.0 + (magnetLvl > 0 ? 0.30 + CGFloat(magnetLvl - 1) * 0.25 : 0))
+        let dashUpgMult: CGFloat = 1.0 + CGFloat(upgLevel(.dashEnergy)) * 0.12
+        let perkMult: CGFloat = 1.0 + (magnetLvl > 0 ? 0.30 + CGFloat(magnetLvl - 1) * 0.25 : 0)
+        let rechargeRate: CGFloat = 0.62 * dashUpgMult * perkMult
         dashCharge = min(CGFloat(maxDashCharges), dashCharge + realDt * rechargeRate)
 
-        // Combo decay
         if combo > 0 {
             comboTimer -= simDt
             if comboTimer <= 0 {
@@ -1191,7 +1589,6 @@ final class NovaDashScene: SKScene {
             }
         }
 
-        // Invulnerability grace frames
         if invulnTimer > 0 {
             invulnTimer = max(0, invulnTimer - realDt)
             playerRoot.alpha = (Int(elapsedRealTime * 22) % 2 == 0) ? 0.38 : 1.0
@@ -1199,21 +1596,18 @@ final class NovaDashScene: SKScene {
             playerRoot.alpha = 1.0
         }
 
-        // Decay per-enemy dash hit cooldowns
-        for (eid, t) in dashHitCooldowns {
-            let next = t - simDt
-            if next <= 0 {
-                dashHitCooldowns.removeValue(forKey: eid)
-            } else {
-                dashHitCooldowns[eid] = next
+        if !dashHitCooldowns.isEmpty {
+            var nextMap: [UUID: CGFloat] = [:]
+            for (eid, t) in dashHitCooldowns {
+                let rem = t - simDt
+                if rem > 0 { nextMap[eid] = rem }
             }
+            dashHitCooldowns = nextMap
         }
 
-        // Integrate velocity
         playerPos.x += playerVel.x * simDt
         playerPos.y += playerVel.y * simDt
 
-        // Arena wall ricochet
         let bounds = arenaRect.insetBy(dx: playerRadius, dy: playerRadius)
         var bounced = false
         var bouncePoint = playerPos
@@ -1246,7 +1640,6 @@ final class NovaDashScene: SKScene {
             handleWallRicochet(at: bouncePoint)
         }
 
-        // Smooth drag deceleration
         let drag: CGFloat = isPlayerDashing ? 2.25 : 4.2
         let damping = exp(-drag * simDt)
         playerVel.x *= damping
@@ -1257,25 +1650,22 @@ final class NovaDashScene: SKScene {
             playerVel = .zero
         }
 
-        // Update player visual orientation & aura
         playerRoot.position = playerPos
         playerRing.zRotation += simDt * (isPlayerDashing ? 7.5 : 1.8)
 
         if isPlayerDashing {
-            let dirAngle = atan2(playerVel.y, playerVel.x)
-            playerAura.zRotation = dirAngle
+            playerAura.zRotation = atan2(playerVel.y, playerVel.x)
             let auraIntensity = min(1.0, (speed - dashKillSpeed) / 520.0 + 0.35)
             playerAura.alpha = auraIntensity
-            let heavyScale = 1.0 + CGFloat(perkLevel(.heavyCore)) * 0.16
-            playerAura.setScale(heavyScale * (0.95 + auraIntensity * 0.25))
-            playerGlow.setScale(1.25)
+            let radiusScale = 1.0 + CGFloat(upgLevel(.plasmaRadius)) * 0.06 + CGFloat(perkLevel(.heavyCore)) * 0.14
+            playerAura.setScale(radiusScale * (0.95 + auraIntensity * 0.25))
+            playerGlow.setScale(1.22)
 
-            // Blade Trail perk embers
             let bladeLvl = perkLevel(.bladeTrail)
             if bladeLvl > 0 {
                 bladeEmberTimer -= simDt
                 if bladeEmberTimer <= 0 {
-                    bladeEmberTimer = 0.032
+                    bladeEmberTimer = 0.045
                     spawnBladeEmber(at: playerPos, level: bladeLvl)
                 }
             }
@@ -1284,40 +1674,33 @@ final class NovaDashScene: SKScene {
             playerGlow.setScale(1.0)
         }
 
-        // Trail ribbon
-        trailPoints.append(playerPos)
-        let maxTrail = isPlayerDashing ? 20 : 10
-        while trailPoints.count > maxTrail {
-            trailPoints.removeFirst()
-        }
-        renderTrail(widthScale: isPlayerDashing ? 1.25 : 0.65)
+        appendTrailPoint(playerPos, maxCount: isPlayerDashing ? 16 : 8)
+        renderSpriteTrail(scaleMult: isPlayerDashing ? 1.2 : 0.65)
     }
 
     private func handleWallRicochet(at point: CGPoint) {
         dashBounces += 1
-        spawnBurst(at: point, color: activeSkin.secondaryUIColor, count: 12, speedRange: 80...240)
-        spawnRing(at: point, color: activeSkin.secondaryUIColor, startR: 8, endR: 48, duration: 0.22)
-        addShake(4.2)
+        spawnBurst(at: point, color: activeSkin.secondaryUIColor, count: 7, speedRange: 80...210)
+        spawnRing(at: point, color: activeSkin.secondaryUIColor, startR: 10, endR: 48, duration: 0.20)
+        addShake(4.0)
 
-        Task { @MainActor in
-            HapticManager.shared.ricochet()
-            SoundEngine.shared.playBounce()
-        }
+        HapticManager.shared.ricochet()
+        SoundEngine.shared.playBounce()
 
-        if dashBounces == 1 {
-            spawnFloatingText("РИКОШЕТ!", at: CGPoint(x: point.x, y: min(arenaRect.maxY - 24, max(arenaRect.minY + 24, point.y))), color: UIColor(hex: 0xFFBE2E), size: 14)
-        } else {
-            spawnFloatingText("РИКОШЕТ x\(dashBounces)!", at: CGPoint(x: point.x, y: min(arenaRect.maxY - 24, max(arenaRect.minY + 24, point.y))), color: UIColor(hex: 0xFFBE2E), size: 15)
-        }
+        let textY = min(arenaRect.maxY - 24, max(arenaRect.minY + 24, point.y))
+        let label = dashBounces == 1 ? "РИКОШЕТ!" : "РИКОШЕТ x\(dashBounces)!"
+        spawnFloatingText(label, at: CGPoint(x: point.x, y: textY), color: UIColor(hex: 0xFFBE2E), size: 14, priority: true)
 
-        // Shockwave perk
         let shockLvl = perkLevel(.shockwave)
-        if shockLvl > 0 {
-            let shockR: CGFloat = 115 + CGFloat(shockLvl) * 28
-            let shockDmg: CGFloat = 1.0 + CGFloat(shockLvl) * 0.75
-            spawnRing(at: point, color: activeSkin.primaryUIColor, startR: 16, endR: shockR, duration: 0.30, lineWidth: 4.0)
+        let ricUpg = upgLevel(.ricochetForce)
+        let hasPassiveWave = ricUpg >= 4
+        if shockLvl > 0 || hasPassiveWave {
+            let effLvl = shockLvl + (hasPassiveWave ? 1 : 0)
+            let shockR: CGFloat = 105 + CGFloat(effLvl) * 26
+            let shockDmg: CGFloat = baseDashDamage * (0.65 + CGFloat(effLvl) * 0.30)
+            spawnRing(at: point, color: activeSkin.primaryUIColor, startR: 18, endR: shockR, duration: 0.28)
             for enemy in Array(enemies) {
-                guard enemy.spawnTimer <= 0 else { continue }
+                guard !enemy.isDead, enemy.spawnTimer <= 0 else { continue }
                 if hypot(enemy.pos.x - point.x, enemy.pos.y - point.y) <= shockR + enemy.radius {
                     damageEnemy(enemy, amount: shockDmg, fromDash: false, isExplosion: true)
                 }
@@ -1325,34 +1708,22 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    private func renderTrail(widthScale: CGFloat) {
-        guard trailPoints.count >= 2 else {
-            trailGlowNode.path = nil
-            trailCoreNode.path = nil
-            return
-        }
-        let path = CGMutablePath()
-        path.move(to: trailPoints[0])
-        for i in 1..<trailPoints.count {
-            path.addLine(to: trailPoints[i])
-        }
-        trailGlowNode.path = path
-        trailGlowNode.lineWidth = 13.0 * widthScale
-        trailCoreNode.path = path
-        trailCoreNode.lineWidth = 4.2 * widthScale
-    }
-
-    // MARK: - Blade Trail Embers
+    // MARK: - Blade Trail Embers (Capped)
 
     private func spawnBladeEmber(at pos: CGPoint, level: Int) {
-        let r: CGFloat = 13 + CGFloat(level) * 4.5
-        let life: CGFloat = 0.55 + CGFloat(level) * 0.22
-        let node = SKShapeNode(circleOfRadius: r)
+        if bladeEmbers.count >= maxActiveEmbers {
+            let oldest = bladeEmbers.removeFirst()
+            oldest.node.removeFromParent()
+        }
+        let r: CGFloat = 14 + CGFloat(level) * 4.5
+        let life: CGFloat = 0.50 + CGFloat(level) * 0.18
+        let node = SKSpriteNode(texture: glowTexture)
         node.position = pos
-        node.fillColor = activeSkin.accentUIColor.withAlphaComponent(0.32)
-        node.strokeColor = activeSkin.secondaryUIColor.withAlphaComponent(0.75)
-        node.lineWidth = 1.6
+        node.size = CGSize(width: r * 2.1, height: r * 2.1)
+        node.color = activeSkin.accentUIColor
+        node.colorBlendFactor = 1.0
         node.blendMode = .add
+        node.alpha = 0.68
         fxBackLayer.addChild(node)
 
         bladeEmbers.append(BladeEmberEntity(
@@ -1360,7 +1731,7 @@ final class NovaDashScene: SKScene {
             pos: pos,
             radius: r,
             life: life,
-            damage: 0.8 + CGFloat(level) * 0.45
+            damage: baseDashDamage * (0.45 + CGFloat(level) * 0.20)
         ))
     }
 
@@ -1374,11 +1745,11 @@ final class NovaDashScene: SKScene {
                 continue
             }
             let ratio = ember.life / ember.maxLife
-            ember.node.alpha = ratio
-            ember.node.setScale(0.45 + ratio * 0.65)
+            ember.node.alpha = ratio * 0.68
+            ember.node.setScale(0.45 + ratio * 0.60)
 
             for enemy in Array(enemies) {
-                guard enemy.spawnTimer <= 0, !ember.hitEnemyIDs.contains(enemy.id) else { continue }
+                guard !enemy.isDead, enemy.spawnTimer <= 0, !ember.hitEnemyIDs.contains(enemy.id) else { continue }
                 if hypot(enemy.pos.x - ember.pos.x, enemy.pos.y - ember.pos.y) < ember.radius + enemy.radius {
                     ember.hitEnemyIDs.insert(enemy.id)
                     damageEnemy(enemy, amount: ember.damage, fromDash: false, isExplosion: false)
@@ -1393,35 +1764,30 @@ final class NovaDashScene: SKScene {
         let rect = arenaRect
         let dashingNow = isPlayerDashing
         let hitR = effectivePlayerHitRadius
+        let speedMult = CGFloat(currentLocation.enemySpeedMult)
 
         for enemy in Array(enemies) {
-            guard enemies.contains(where: { $0.id == enemy.id }) else { continue }
+            guard !enemy.isDead else { continue }
 
-            // Spawn warp-in phase
             if enemy.spawnTimer > 0 {
                 enemy.spawnTimer -= dt
-                let p = max(0, enemy.spawnTimer / 0.75)
-                enemy.spawnRing?.setScale(0.55 + p * 0.9)
-                enemy.spawnRing?.alpha = 0.85 * (1.0 - p * 0.4)
-                enemy.bodyShape.alpha = 0.2 + (1.0 - p) * 0.8
-                enemy.glowSprite.alpha = 0.15 + (1.0 - p) * 0.4
+                let p = max(0, enemy.spawnTimer / 0.72)
+                enemy.spawnRing?.setScale(0.45 + p * 0.90)
+                enemy.spawnRing?.alpha = 0.80 * (1.0 - p * 0.35)
+                enemy.bodySprite.alpha = 0.2 + (1.0 - p) * 0.8
+                enemy.glowSprite.alpha = 0.12 + (1.0 - p) * 0.32
                 if enemy.spawnTimer <= 0 {
                     enemy.spawnRing?.removeFromParent()
                     enemy.spawnRing = nil
-                    enemy.bodyShape.alpha = 1.0
-                    enemy.glowSprite.alpha = 0.52
+                    enemy.bodySprite.alpha = 1.0
+                    enemy.glowSprite.alpha = 0.42
                 }
                 continue
             }
 
-            if enemy.hitCooldown > 0 {
-                enemy.hitCooldown = max(0, enemy.hitCooldown - dt)
-            }
             if enemy.hitFlash > 0 {
                 enemy.hitFlash = max(0, enemy.hitFlash - dt)
-                enemy.bodyShape.fillColor = enemy.hitFlash > 0
-                    ? UIColor.white.withAlphaComponent(0.85)
-                    : defaultEnemyFill(enemy.kind)
+                enemy.bodySprite.colorBlendFactor = enemy.hitFlash > 0 ? 0.9 : 0.0
             }
 
             let toPlayer = CGPoint(x: playerPos.x - enemy.pos.x, y: playerPos.y - enemy.pos.y)
@@ -1429,16 +1795,15 @@ final class NovaDashScene: SKScene {
             let dirX = toPlayer.x / distToPlayer
             let dirY = toPlayer.y / distToPlayer
 
-            // Archetype AI
             switch enemy.kind {
             case .shard:
-                let spd: CGFloat = min(130, 68 + CGFloat(wave) * 4.5)
+                let spd: CGFloat = min(155, (68 + CGFloat(stage) * 5.0) * speedMult)
                 enemy.vel.x += (dirX * spd - enemy.vel.x) * min(1, dt * 3.5)
                 enemy.vel.y += (dirY * spd - enemy.vel.y) * min(1, dt * 3.5)
                 enemy.angle = atan2(enemy.vel.y, enemy.vel.x) - CGFloat.pi * 0.5
 
             case .miniShard:
-                let spd: CGFloat = min(168, 108 + CGFloat(wave) * 4.0)
+                let spd: CGFloat = min(190, (108 + CGFloat(stage) * 5.0) * speedMult)
                 enemy.vel.x += (dirX * spd - enemy.vel.x) * min(1, dt * 4.0)
                 enemy.vel.y += (dirY * spd - enemy.vel.y) * min(1, dt * 4.0)
                 enemy.angle = atan2(enemy.vel.y, enemy.vel.x) - CGFloat.pi * 0.5
@@ -1446,62 +1811,56 @@ final class NovaDashScene: SKScene {
             case .spinner:
                 let desiredDist: CGFloat = 155
                 let radial: CGFloat = distToPlayer > desiredDist ? 55 : (distToPlayer < 105 ? -45 : 0)
-                let tangentX = -dirY * 52
-                let tangentY = dirX * 52
+                let tangentX = -dirY * 54 * speedMult
+                let tangentY = dirX * 54 * speedMult
                 enemy.vel.x += (dirX * radial + tangentX - enemy.vel.x) * min(1, dt * 2.5)
                 enemy.vel.y += (dirY * radial + tangentY - enemy.vel.y) * min(1, dt * 2.5)
                 enemy.angle += dt * 2.2
 
                 enemy.attackTimer -= dt
-                if enemy.attackTimer <= 0.55 && enemy.attackTimer > 0 {
-                    enemy.glowSprite.setScale(1.35)
-                } else {
-                    enemy.glowSprite.setScale(1.0)
-                }
+                enemy.glowSprite.setScale((enemy.attackTimer <= 0.55 && enemy.attackTimer > 0) ? 1.32 : 1.0)
                 if enemy.attackTimer <= 0 {
-                    enemy.attackTimer = max(1.85, 2.85 - CGFloat(wave) * 0.05)
+                    enemy.attackTimer = max(1.55, 2.75 / speedMult)
                     let base = atan2(dirY, dirX)
+                    let orbSpd: CGFloat = min(255, 175 * speedMult)
                     for offset in [-0.30, 0.0, 0.30] as [CGFloat] {
-                        spawnEnemyOrb(at: enemy.pos, angle: base + offset, speed: 185, color: UIColor(hex: 0xFFAE2B))
+                        spawnEnemyOrb(at: enemy.pos, angle: base + offset, speed: orbSpd, color: UIColor(hex: 0xFFAE2B))
                     }
                 }
 
             case .aegis:
-                let spd: CGFloat = min(98, 56 + CGFloat(wave) * 3.0)
+                let spd: CGFloat = min(120, 58 * speedMult)
                 enemy.vel.x += (dirX * spd - enemy.vel.x) * min(1, dt * 2.5)
                 enemy.vel.y += (dirY * spd - enemy.vel.y) * min(1, dt * 2.5)
-                // Shield rotates smoothly toward player
                 let targetAngle = atan2(dirY, dirX)
                 let diff = Self.normalizeAngle(targetAngle - enemy.shieldAngle)
-                enemy.shieldAngle += diff * min(1, dt * 1.9)
-                enemy.shieldNode?.zRotation = enemy.shieldAngle
+                enemy.shieldAngle += diff * min(1, dt * (1.85 * speedMult))
+                enemy.shieldSprite?.zRotation = enemy.shieldAngle
                 enemy.angle += dt * 0.9
 
             case .sniper:
                 let radial: CGFloat = distToPlayer < 165 ? -55 : (distToPlayer > 250 ? 45 : 0)
                 enemy.vel.x += (dirX * radial - enemy.vel.x) * min(1, dt * 2.8)
                 enemy.vel.y += (dirY * radial - enemy.vel.y) * min(1, dt * 2.8)
-                updateSniperAI(enemy, dt: dt, dirAngle: atan2(dirY, dirX))
+                updateSniperAI(enemy, dt: dt, dirAngle: atan2(dirY, dirX), speedMult: speedMult)
 
             case .novaBomb:
-                // Gentle float & pulse
                 enemy.angle += dt * 1.1
-                let pulse = 1.0 + sin(elapsedRealTime * 6.5) * 0.09
-                enemy.bodyShape.setScale(pulse)
-                enemy.vel.x += (-enemy.vel.x) * min(1, dt * 1.2)
-                enemy.vel.y += (-enemy.vel.y) * min(1, dt * 1.2)
+                let pulse = 1.0 + sin(elapsedRealTime * 6.5) * 0.08
+                enemy.bodySprite.setScale(pulse)
+                enemy.vel.x *= max(0, 1.0 - dt * 1.2)
+                enemy.vel.y *= max(0, 1.0 - dt * 1.2)
 
             case .splitter:
-                let spd: CGFloat = min(115, 62 + CGFloat(wave) * 3.5)
+                let spd: CGFloat = min(138, 66 * speedMult)
                 enemy.vel.x += (dirX * spd - enemy.vel.x) * min(1, dt * 3.0)
                 enemy.vel.y += (dirY * spd - enemy.vel.y) * min(1, dt * 3.0)
                 enemy.angle += dt * 2.6
 
             case .boss:
-                updateBossAI(enemy, dt: dt, rect: rect, dirAngle: atan2(dirY, dirX))
+                updateBossAI(enemy, dt: dt, rect: rect, dirAngle: atan2(dirY, dirX), speedMult: speedMult)
             }
 
-            // Integrate enemy position & clamp softly in arena
             enemy.pos.x += enemy.vel.x * dt
             enemy.pos.y += enemy.vel.y * dt
 
@@ -1512,16 +1871,14 @@ final class NovaDashScene: SKScene {
             if enemy.pos.y > eb.maxY { enemy.pos.y = eb.maxY; enemy.vel.y = -abs(enemy.vel.y) * 0.7 }
 
             enemy.rootNode.position = enemy.pos
-            enemy.bodyShape.zRotation = enemy.angle
+            enemy.bodySprite.zRotation = enemy.angle
 
-            // Collision with player
             let collisionDist = hypot(enemy.pos.x - playerPos.x, enemy.pos.y - playerPos.y)
             if dashingNow {
                 if collisionDist <= hitR + enemy.radius && dashHitCooldowns[enemy.id] == nil {
                     handleDashEnemyCollision(enemy)
                 }
             } else {
-                // Non-dashing body collision damages player (except passive Nova Bombs!)
                 if enemy.kind != .novaBomb && collisionDist <= playerRadius + enemy.radius - 4 {
                     damagePlayer(from: enemy.pos)
                 }
@@ -1529,60 +1886,49 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    private func updateSniperAI(_ enemy: EnemyEntity, dt: CGFloat, dirAngle: CGFloat) {
+    private func updateSniperAI(_ enemy: EnemyEntity, dt: CGFloat, dirAngle: CGFloat, speedMult: CGFloat) {
         enemy.attackTimer -= dt
-        guard let line = enemy.laserLine else { return }
+        guard let beam = enemy.laserSprite else { return }
 
         switch enemy.sniperState {
-        case 0: // Idle cooldown
+        case 0:
             enemy.aimAngle = dirAngle
             enemy.angle = dirAngle - CGFloat.pi * 0.5
-            line.isHidden = true
+            beam.isHidden = true
             if enemy.attackTimer <= 0 {
                 enemy.sniperState = 1
-                enemy.attackTimer = 1.45
+                enemy.attackTimer = max(0.95, 1.45 / sqrt(speedMult))
             }
 
-        case 1: // Tracking sightline
+        case 1:
             let diff = Self.normalizeAngle(dirAngle - enemy.aimAngle)
             enemy.aimAngle += diff * min(1, dt * 4.5)
             enemy.angle = enemy.aimAngle - CGFloat.pi * 0.5
-            drawRayLine(line, from: enemy.pos, angle: enemy.aimAngle, length: 900)
-            line.strokeColor = UIColor(hex: 0xFF3BA7, alpha: 0.42)
-            line.lineWidth = 1.5
-            line.isHidden = false
+            positionBeam(beam, from: enemy.pos, angle: enemy.aimAngle, thickness: 2.0, color: UIColor(hex: 0xFF3BA7), alpha: 0.45)
             if enemy.attackTimer <= 0 {
                 enemy.sniperState = 2
                 enemy.attackTimer = 0.42
             }
 
-        case 2: // Locked warning pulse
-            drawRayLine(line, from: enemy.pos, angle: enemy.aimAngle, length: 900)
+        case 2:
             let flash = (Int(elapsedRealTime * 28) % 2 == 0)
-            line.strokeColor = flash ? UIColor.white : UIColor(hex: 0xFF3B7F)
-            line.lineWidth = 2.8
-            line.isHidden = false
+            positionBeam(beam, from: enemy.pos, angle: enemy.aimAngle, thickness: 3.4, color: flash ? .white : UIColor(hex: 0xFF3B7F), alpha: 0.9)
             if enemy.attackTimer <= 0 {
                 enemy.sniperState = 3
                 enemy.attackTimer = 0.22
-                Task { @MainActor in
-                    SoundEngine.shared.playLaserFire()
-                }
+                SoundEngine.shared.playLaserFire()
                 addShake(4.0)
             }
 
-        case 3: // Active lethal laser beam
-            drawRayLine(line, from: enemy.pos, angle: enemy.aimAngle, length: 900)
-            line.strokeColor = UIColor(hex: 0xFF85C8)
-            line.lineWidth = 11.0
-            line.isHidden = false
+        case 3:
+            positionBeam(beam, from: enemy.pos, angle: enemy.aimAngle, thickness: 11.5, color: UIColor(hex: 0xFF85C8), alpha: 0.95)
             if !isPlayerDashing && pointToRayDistance(point: playerPos, origin: enemy.pos, angle: enemy.aimAngle) < playerRadius + 8 {
                 damagePlayer(from: enemy.pos)
             }
             if enemy.attackTimer <= 0 {
                 enemy.sniperState = 0
-                enemy.attackTimer = max(1.6, 2.4 - CGFloat(wave) * 0.04)
-                line.isHidden = true
+                enemy.attackTimer = max(1.35, 2.3 / speedMult)
+                beam.isHidden = true
             }
 
         default:
@@ -1590,14 +1936,11 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    private func updateBossAI(_ boss: EnemyEntity, dt: CGFloat, rect: CGRect, dirAngle: CGFloat) {
+    private func updateBossAI(_ boss: EnemyEntity, dt: CGFloat, rect: CGRect, dirAngle: CGFloat, speedMult: CGFloat) {
         boss.angle += dt * 0.65
-        if let inner = boss.bodyShape.childNode(withName: "bossInner") {
-            inner.zRotation -= dt * 1.9
-        }
+        boss.innerSprite?.zRotation -= dt * 1.9
 
-        // Smooth figure-8 hover in upper-middle arena
-        let targetX = rect.midX + sin(elapsedRealTime * 0.72) * (rect.width * 0.26)
+        let targetX = rect.midX + sin(elapsedRealTime * 0.72 * sqrt(speedMult)) * (rect.width * 0.26)
         let targetY = rect.minY + rect.height * 0.68 + cos(elapsedRealTime * 1.1) * 44
         boss.vel.x += ((targetX - boss.pos.x) * 2.0 - boss.vel.x) * min(1, dt * 3.0)
         boss.vel.y += ((targetY - boss.pos.y) * 2.0 - boss.vel.y) * min(1, dt * 3.0)
@@ -1605,46 +1948,43 @@ final class NovaDashScene: SKScene {
         boss.bossPhaseTimer -= dt
         boss.attackTimer -= dt
 
-        // Hide lasers unless in cross-laser phase
         let inLaserPhase = (boss.bossPhase == 1)
-        for l in boss.bossLaserNodes {
-            l.isHidden = !inLaserPhase
+        for b in boss.bossLaserSprites {
+            b.isHidden = !inLaserPhase
         }
 
         switch boss.bossPhase {
-        case 0: // Spiral orb ring bursts
+        case 0:
             if boss.attackTimer <= 0 {
-                boss.attackTimer = max(0.85, 1.25 - CGFloat(boss.bossTier - 1) * 0.1)
-                let count = 8 + min(4, boss.bossTier)
+                boss.attackTimer = max(0.75, 1.25 / sqrt(speedMult))
+                let count = 8 + min(5, boss.bossTier)
                 let offset = elapsedRealTime * 1.4
+                let orbSpd: CGFloat = min(255, 170 * speedMult)
                 for i in 0..<count {
                     let a = offset + (CGFloat(i) / CGFloat(count)) * CGFloat.pi * 2.0
-                    spawnEnemyOrb(at: boss.pos, angle: a, speed: 175, color: UIColor(hex: 0xFF4D8D))
+                    spawnEnemyOrb(at: boss.pos, angle: a, speed: orbSpd, color: UIColor(hex: 0xFF4D8D))
                 }
             }
 
-        case 1: // Rotating cross-lasers with clear telegraph!
+        case 1:
             let elapsedPhase = 3.8 - boss.bossPhaseTimer
             let firing = elapsedPhase > 1.25
-            boss.bossCrossAngle += dt * (firing ? 0.58 : 0.25)
+            boss.bossCrossAngle += dt * (firing ? 0.56 * sqrt(speedMult) : 0.24)
 
-            for (idx, line) in boss.bossLaserNodes.enumerated() {
+            for (idx, beam) in boss.bossLaserSprites.enumerated() {
                 let a = boss.bossCrossAngle + CGFloat(idx) * (CGFloat.pi * 0.5)
-                drawRayLine(line, from: boss.pos, angle: a, length: 900)
                 if !firing {
                     let blink = (Int(elapsedRealTime * 20) % 2 == 0)
-                    line.strokeColor = blink ? UIColor(hex: 0xFFBE2E, alpha: 0.75) : UIColor(hex: 0xFF3B7F, alpha: 0.35)
-                    line.lineWidth = 2.2
+                    positionBeam(beam, from: boss.pos, angle: a, thickness: 2.6, color: blink ? UIColor(hex: 0xFFBE2E) : UIColor(hex: 0xFF3B7F), alpha: blink ? 0.8 : 0.4)
                 } else {
-                    line.strokeColor = UIColor(hex: 0xFF5C93, alpha: 0.92)
-                    line.lineWidth = 10.5
+                    positionBeam(beam, from: boss.pos, angle: a, thickness: 11.0, color: UIColor(hex: 0xFF5C93), alpha: 0.92)
                     if !isPlayerDashing && pointToRayDistance(point: playerPos, origin: boss.pos, angle: a) < playerRadius + 7 {
                         damagePlayer(from: boss.pos)
                     }
                 }
             }
 
-        default: // Phase 2: Summon Nova Bomb + Shards (tactical opportunity!)
+        default:
             if boss.attackTimer <= 0 {
                 boss.attackTimer = 99
                 if enemies.count < 7 {
@@ -1652,9 +1992,9 @@ final class NovaDashScene: SKScene {
                     spawnEnemy(kind: .shard)
                     spawnEnemy(kind: .shard)
                 }
-                // Targeted 5-orb fan
+                let orbSpd: CGFloat = min(265, 190 * speedMult)
                 for offset in [-0.45, -0.22, 0.0, 0.22, 0.45] as [CGFloat] {
-                    spawnEnemyOrb(at: boss.pos, angle: dirAngle + offset, speed: 195, color: UIColor(hex: 0xFFBE2E))
+                    spawnEnemyOrb(at: boss.pos, angle: dirAngle + offset, speed: orbSpd, color: UIColor(hex: 0xFFBE2E))
                 }
             }
         }
@@ -1670,14 +2010,13 @@ final class NovaDashScene: SKScene {
     // MARK: - Combat & Damage Resolution
 
     private func handleDashEnemyCollision(_ enemy: EnemyEntity) {
+        guard !enemy.isDead else { return }
         dashHitCooldowns[enemy.id] = 0.24
 
-        // Check Aegis frontal shield (unless Heavy Core pierces!)
-        if enemy.kind == .aegis && perkLevel(.heavyCore) == 0 {
+        if enemy.kind == .aegis && !canPierceAegisShield {
             let approachAngle = atan2(playerPos.y - enemy.pos.y, playerPos.x - enemy.pos.x)
             let diff = abs(Self.normalizeAngle(approachAngle - enemy.shieldAngle))
             if diff < 1.32 {
-                // Deflect player safely off shield!
                 let nx = cos(approachAngle)
                 let ny = sin(approachAngle)
                 let spd = max(460, hypot(playerVel.x, playerVel.y) * 0.85)
@@ -1685,23 +2024,21 @@ final class NovaDashScene: SKScene {
                 enemy.vel.x -= nx * 160
                 enemy.vel.y -= ny * 160
 
-                spawnBurst(at: CGPoint(x: enemy.pos.x + nx * enemy.radius, y: enemy.pos.y + ny * enemy.radius), color: UIColor(hex: 0xFFD24D), count: 14, speedRange: 100...260)
-                spawnFloatingText("ЩИТ!", at: enemy.pos, color: UIColor(hex: 0xFFD24D), size: 15)
+                let hitPt = CGPoint(x: enemy.pos.x + nx * enemy.radius, y: enemy.pos.y + ny * enemy.radius)
+                spawnBurst(at: hitPt, color: UIColor(hex: 0xFFD24D), count: 8, speedRange: 100...230)
+                spawnFloatingText("ЩИТ!", at: enemy.pos, color: UIColor(hex: 0xFFD24D), size: 15, priority: true)
                 addShake(5.0)
-                Task { @MainActor in
-                    HapticManager.shared.shieldClang()
-                    SoundEngine.shared.playShieldClang()
-                }
+                HapticManager.shared.shieldClang()
+                SoundEngine.shared.playShieldClang()
                 return
             }
         }
 
-        // Compute dash damage with bounce multiplier
-        let chronoBonus = CGFloat(perkLevel(.chronoFocus)) * 0.35
-        let bounceMult = 1.0 + CGFloat(dashBounces) * (0.35 + chronoBonus)
+        let ricUpgBonus = CGFloat(upgLevel(.ricochetForce)) * 0.18
+        let chronoPerkBonus = CGFloat(perkLevel(.chronoFocus)) * 0.35
+        let bounceMult = 1.0 + CGFloat(dashBounces) * (0.35 + ricUpgBonus + chronoPerkBonus)
         let dmg = baseDashDamage * bounceMult
 
-        // Knockback & Boss bounce-back so boss doesn't eat multi-hits weirdly
         if enemy.kind == .boss {
             let away = atan2(playerPos.y - enemy.pos.y, playerPos.x - enemy.pos.x)
             let spd = max(460, hypot(playerVel.x, playerVel.y) * 0.78)
@@ -1710,65 +2047,61 @@ final class NovaDashScene: SKScene {
 
         damageEnemy(enemy, amount: dmg, fromDash: true, isExplosion: false)
 
-        // Chain Lightning perk
-        let lightLvl = perkLevel(.chainLightning)
-        if lightLvl > 0 {
-            triggerChainLightning(from: enemy, level: lightLvl)
+        let lightPerk = perkLevel(.chainLightning)
+        let staticUpg = upgLevel(.staticArc)
+        if lightPerk > 0 || staticUpg > 0 {
+            let targetsCount = (lightPerk > 0 ? (1 + lightPerk) : 0) + (staticUpg > 0 ? (1 + staticUpg / 5) : 0)
+            let arcDmg: CGFloat = (lightPerk > 0 ? (0.85 + CGFloat(lightPerk) * 0.55) : 0)
+                + (staticUpg > 0 ? (0.40 + CGFloat(staticUpg) * 0.35) : 0)
+            triggerChainLightning(from: enemy, maxTargets: min(5, targetsCount), damage: arcDmg)
         }
     }
 
-    private func triggerChainLightning(from source: EnemyEntity, level: Int) {
+    private func triggerChainLightning(from source: EnemyEntity, maxTargets: Int, damage: CGFloat) {
         let targets = enemies
-            .filter { $0.id != source.id && $0.spawnTimer <= 0 }
+            .filter { !$0.isDead && $0.id != source.id && $0.spawnTimer <= 0 }
             .sorted {
                 hypot($0.pos.x - source.pos.x, $0.pos.y - source.pos.y) <
                 hypot($1.pos.x - source.pos.x, $1.pos.y - source.pos.y)
             }
-            .prefix(1 + level)
+            .prefix(maxTargets)
 
         var struckAny = false
         for target in targets {
             let d = hypot(target.pos.x - source.pos.x, target.pos.y - source.pos.y)
-            guard d <= 220 else { continue }
+            guard d <= 225 else { continue }
             struckAny = true
             spawnLightningArc(from: source.pos, to: target.pos)
-            damageEnemy(target, amount: 0.9 + CGFloat(level) * 0.55, fromDash: false, isExplosion: false)
+            damageEnemy(target, amount: damage, fromDash: false, isExplosion: false)
         }
         if struckAny {
-            Task { @MainActor in
-                SoundEngine.shared.playLightning()
-            }
+            SoundEngine.shared.playLightning()
         }
     }
 
     private func damageEnemy(_ enemy: EnemyEntity, amount: CGFloat, fromDash: Bool, isExplosion: Bool) {
-        guard let idx = enemies.firstIndex(where: { $0.id == enemy.id }) else { return }
+        guard !enemy.isDead, let idx = enemies.firstIndex(where: { $0.id == enemy.id }) else { return }
 
         enemy.hp -= amount
-        enemy.hitFlash = 0.09
+        enemy.hitFlash = 0.085
 
         if enemy.kind == .boss {
-            let frac = max(0, Double(enemy.hp / enemy.maxHP))
-            Task { @MainActor [weak self] in
-                self?.gameState?.bossHPFraction = frac
-            }
+            gameState?.bossHPFraction = max(0, Double(enemy.hp / enemy.maxHP))
         }
 
         if enemy.hp > 0 {
-            spawnBurst(at: enemy.pos, color: .white, count: 7, speedRange: 60...180)
-            addShake(3.0)
-            let hitCombo = max(1, combo)
-            Task { @MainActor in
-                HapticManager.shared.enemyHit(combo: hitCombo, killed: false)
-                SoundEngine.shared.playHit(combo: hitCombo, killed: false)
-            }
+            spawnBurst(at: enemy.pos, color: .white, count: 4, speedRange: 60...150)
+            addShake(2.8)
+            let curCombo = max(1, combo)
+            HapticManager.shared.enemyHit(combo: curCombo, killed: false)
+            SoundEngine.shared.playHit(combo: curCombo, killed: false)
             return
         }
 
-        // Enemy destroyed!
+        enemy.isDead = true
         enemies.remove(at: idx)
-        enemy.laserLine?.removeFromParent()
-        for l in enemy.bossLaserNodes { l.removeFromParent() }
+        enemy.laserSprite?.removeFromParent()
+        for b in enemy.bossLaserSprites { b.removeFromParent() }
         enemy.rootNode.removeFromParent()
 
         kills += 1
@@ -1778,64 +2111,56 @@ final class NovaDashScene: SKScene {
 
         if fromDash {
             dashKills += 1
-            // Refill +1 dash charge on kill for addictive chain flow!
             dashCharge = min(CGFloat(maxDashCharges), dashCharge + 1.0)
         }
 
-        // Vampiric Combo perk
         let vampLvl = perkLevel(.vampiric)
-        if vampLvl > 0 && !vampiricUsedThisWave {
+        if vampLvl > 0 && !vampiricUsedThisStage {
             let threshold = vampLvl >= 2 ? 4 : 5
             if combo >= threshold && hp < maxHP {
-                vampiricUsedThisWave = true
+                vampiricUsedThisStage = true
                 hp = min(maxHP, hp + 1)
-                spawnFloatingText("+1 ЩИТ", at: playerPos, color: UIColor(hex: 0x26F7A8), size: 15)
+                spawnFloatingText("+1 ЩИТ", at: playerPos, color: UIColor(hex: 0x26F7A8), size: 15, priority: true)
             }
         }
 
-        // Score calculation
         let basePts: Int
         switch enemy.kind {
-        case .boss:      basePts = 800 * enemy.bossTier
-        case .aegis, .sniper: basePts = 140
-        case .spinner, .splitter: basePts = 120
-        case .novaBomb:  basePts = 100
-        case .miniShard: basePts = 45
-        case .shard:     basePts = 80
+        case .boss:               basePts = 900
+        case .aegis, .sniper:     basePts = 145
+        case .spinner, .splitter: basePts = 125
+        case .novaBomb:           basePts = 100
+        case .miniShard:          basePts = 50
+        case .shard:              basePts = 85
         }
         let bounceMult: Double = dashBounces > 0 ? (1.0 + Double(dashBounces) * 0.5) : 1.0
-        let gained = Int(Double(basePts * max(1, combo)) * bounceMult)
+        let gained = Int(Double(basePts * max(1, combo)) * bounceMult * scoreRewardMultiplier)
         score += gained
 
-        // Stardust drop
-        let magnetBonus = perkLevel(.magnetSurge) > 1 ? 1.25 : 1.0
+        let dustMult = 1.0 + Double(upgLevel(.scoreMultiplier)) * 0.14
         let dustCount: Int
         switch enemy.kind {
-        case .boss: dustCount = Int(Double(18 + enemy.bossTier * 6) * magnetBonus)
+        case .boss: dustCount = Int((20.0 + Double(currentLocation.id) * 8.0) * dustMult)
         case .miniShard: dustCount = 1
-        default: dustCount = Int(Double(Int.random(in: 2...3)) * magnetBonus)
+        default: dustCount = max(1, Int(Double(Int.random(in: 2...3)) * dustMult))
         }
-        spawnDustMotes(at: enemy.pos, count: dustCount)
+        spawnDustMotes(at: enemy.pos, totalValue: dustCount)
 
-        // Juicy VFX, hit-stop, sound, haptics
         let burstColor = defaultEnemyStroke(enemy.kind)
         let isBigKill = enemy.kind == .boss || enemy.kind == .novaBomb
-        spawnBurst(at: enemy.pos, color: burstColor, count: isBigKill ? 34 : 18, speedRange: isBigKill ? 110...380 : 80...250)
-        spawnRing(at: enemy.pos, color: burstColor, startR: enemy.radius * 0.6, endR: isBigKill ? 120 : 58, duration: isBigKill ? 0.38 : 0.24)
-        spawnFloatingText("+\(gained)", at: enemy.pos, color: combo >= 3 ? UIColor(hex: 0xFFBE2E) : .white, size: combo >= 3 ? 16 : 13)
+        spawnBurst(at: enemy.pos, color: burstColor, count: isBigKill ? 14 : 7, speedRange: isBigKill ? 120...340 : 80...220)
+        spawnRing(at: enemy.pos, color: burstColor, startR: enemy.radius * 0.6, endR: isBigKill ? 115 : 54, duration: isBigKill ? 0.34 : 0.22)
+        spawnFloatingText("+\(gained)", at: enemy.pos, color: combo >= 3 ? UIColor(hex: 0xFFBE2E) : .white, size: combo >= 3 ? 15 : 13, priority: isBigKill)
 
-        hitStopTimer = max(hitStopTimer, isBigKill ? 0.055 : 0.028)
-        addShake(isBigKill ? 12.0 : min(8.5, 4.2 + CGFloat(combo) * 0.65))
+        hitStopTimer = max(hitStopTimer, isBigKill ? 0.045 : 0.022)
+        addShake(isBigKill ? 10.0 : min(7.5, 3.8 + CGFloat(combo) * 0.55))
 
-        let currentCombo = combo
-        Task { @MainActor in
-            HapticManager.shared.enemyHit(combo: currentCombo, killed: true)
-            SoundEngine.shared.playHit(combo: currentCombo, killed: true)
-        }
+        HapticManager.shared.enemyHit(combo: combo, killed: true)
+        SoundEngine.shared.playHit(combo: combo, killed: true)
 
-        // Special on-death mechanics
         if enemy.kind == .novaBomb {
-            detonateNovaExplosion(at: enemy.pos, radius: 170, damage: 5.5, big: true)
+            let bombDmg = max(5.5, baseDashDamage * 3.5)
+            detonateNovaExplosion(at: enemy.pos, radius: 170, damage: bombDmg, big: true)
         } else if enemy.kind == .splitter && !isExplosion && dashBounces == 0 {
             for offsetAngle in [0.0, CGFloat.pi] {
                 let sp = CGPoint(
@@ -1845,37 +2170,30 @@ final class NovaDashScene: SKScene {
                 spawnEnemy(kind: .miniShard, at: sp)
             }
         } else if enemy.kind == .boss {
-            // Boss defeated bonus heal & celebration
             hp = min(maxHP, hp + 1)
             clearEnemyProjectiles()
-            Task { @MainActor [weak self] in
-                self?.gameState?.showBossBar = false
-            }
+            gameState?.showBossBar = false
         }
 
-        // Supernova perk trigger
         let supLvl = perkLevel(.supernova)
         if supLvl > 0 && fromDash && dashKills > 0 && dashKills % 3 == 0 {
             let r: CGFloat = 215 + CGFloat(supLvl) * 42
-            spawnFloatingText("СВЕРХНОВАЯ!", at: playerPos, color: UIColor(hex: 0xFFBE2E), size: 19)
-            detonateNovaExplosion(at: playerPos, radius: r, damage: 4.5 + CGFloat(supLvl) * 1.5, big: true)
+            spawnFloatingText("СВЕРХНОВАЯ!", at: playerPos, color: UIColor(hex: 0xFFBE2E), size: 18, priority: true)
+            detonateNovaExplosion(at: playerPos, radius: r, damage: baseDashDamage * (2.5 + CGFloat(supLvl)), big: true)
         }
 
         syncHUD(force: true)
     }
 
     private func detonateNovaExplosion(at center: CGPoint, radius: CGFloat, damage: CGFloat, big: Bool) {
-        spawnRing(at: center, color: UIColor(hex: 0xFFBE2E), startR: 18, endR: radius, duration: 0.42, lineWidth: 5.5)
-        spawnRing(at: center, color: UIColor(hex: 0xFF3B7F), startR: 10, endR: radius * 0.82, duration: 0.34, lineWidth: 3.5)
-        spawnBurst(at: center, color: UIColor(hex: 0xFFD24D), count: 32, speedRange: 130...410)
-        addShake(big ? 14.0 : 9.0)
+        spawnRing(at: center, color: UIColor(hex: 0xFFBE2E), startR: 18, endR: radius, duration: 0.36)
+        spawnRing(at: center, color: UIColor(hex: 0xFF3B7F), startR: 10, endR: radius * 0.80, duration: 0.28)
+        spawnBurst(at: center, color: UIColor(hex: 0xFFD24D), count: 14, speedRange: 130...360)
+        addShake(big ? 12.0 : 8.0)
 
-        Task { @MainActor in
-            HapticManager.shared.explosion(big: big)
-            SoundEngine.shared.playExplosion(big: big)
-        }
+        HapticManager.shared.explosion(big: big)
+        SoundEngine.shared.playExplosion(big: big)
 
-        // Clear enemy projectiles in blast radius
         for i in (0..<projectiles.count).reversed() {
             let p = projectiles[i]
             if !p.isPlayerSpark && hypot(p.pos.x - center.x, p.pos.y - center.y) <= radius {
@@ -1885,7 +2203,7 @@ final class NovaDashScene: SKScene {
         }
 
         for enemy in Array(enemies) {
-            guard enemy.spawnTimer <= 0 else { continue }
+            guard !enemy.isDead, enemy.spawnTimer <= 0 else { continue }
             if hypot(enemy.pos.x - center.x, enemy.pos.y - center.y) <= radius + enemy.radius {
                 damageEnemy(enemy, amount: damage, fromDash: false, isExplosion: true)
             }
@@ -1897,25 +2215,23 @@ final class NovaDashScene: SKScene {
 
         hp -= 1
         combo = 0
-        invulnTimer = 1.25
-        hitStopTimer = 0.055
-        addShake(13.0)
+        invulnTimer = 1.2 + CGFloat(upgLevel(.shieldArmor)) * 0.08
+        hitStopTimer = 0.048
+        addShake(11.5)
 
-        // Knockback away from threat
         let away = atan2(playerPos.y - sourcePos.y, playerPos.x - sourcePos.x)
         playerVel = CGPoint(x: cos(away) * 320, y: sin(away) * 320)
 
-        spawnBurst(at: playerPos, color: UIColor(hex: 0xFF4769), count: 24, speedRange: 90...300)
-        spawnRing(at: playerPos, color: UIColor(hex: 0xFF4769), startR: 12, endR: 88, duration: 0.32, lineWidth: 3.5)
+        spawnBurst(at: playerPos, color: UIColor(hex: 0xFF4769), count: 12, speedRange: 90...250)
+        spawnRing(at: playerPos, color: UIColor(hex: 0xFF4769), startR: 12, endR: 84, duration: 0.30)
 
-        Task { @MainActor in
-            HapticManager.shared.playerDamage()
-            SoundEngine.shared.playPlayerHit()
-        }
+        HapticManager.shared.playerDamage()
+        SoundEngine.shared.playPlayerHit()
 
         if hp <= 0 {
             triggerGameOver()
         } else {
+            saveProgressNow()
             syncHUD(force: true)
         }
     }
@@ -1925,26 +2241,28 @@ final class NovaDashScene: SKScene {
         isAiming = false
         hideAimVisuals()
         playerRoot.alpha = 0
-        trailPoints.removeAll()
-        trailGlowNode.path = nil
-        trailCoreNode.path = nil
+        clearTrail()
+        flushLiveBank()
 
-        spawnBurst(at: playerPos, color: activeSkin.primaryUIColor, count: 42, speedRange: 90...420)
-        spawnRing(at: playerPos, color: UIColor(hex: 0xFF3B7F), startR: 14, endR: 160, duration: 0.55, lineWidth: 4.5)
+        spawnBurst(at: playerPos, color: activeSkin.primaryUIColor, count: 18, speedRange: 90...340)
+        spawnRing(at: playerPos, color: UIColor(hex: 0xFF3B7F), startR: 14, endR: 150, duration: 0.48)
 
+        let locID = currentLocation.id
+        let st = stage
         let finalScore = score
-        let finalWave = wave
         let finalMaxCombo = maxCombo
         let finalKills = kills
         let finalDust = runDust
 
         syncHUD(force: true)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 520_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self = self, !self.isAlive, !self.isTitleMode else { return }
             self.gameState?.finishRun(
-                score: finalScore,
-                wave: finalWave,
+                locationID: locID,
+                stageReached: st,
+                victory: false,
+                scoreEarned: finalScore,
                 maxCombo: finalMaxCombo,
                 kills: finalKills,
                 dustEarned: finalDust
@@ -1952,67 +2270,48 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    // MARK: - Projectiles & Homing Sparks
+    // MARK: - Projectiles (Single-Sprite Batched)
 
     private func spawnEnemyOrb(at pos: CGPoint, angle: CGFloat, speed: CGFloat, color: UIColor) {
-        let root = SKNode()
-        root.position = pos
-        root.zPosition = 26
+        guard projectiles.count < 42 else { return }
+        let orb = SKSpriteNode(texture: orbTexture)
+        orb.size = CGSize(width: 22, height: 22)
+        orb.position = pos
+        orb.zPosition = 26
+        orb.color = color
+        orb.colorBlendFactor = 0.72
+        orb.blendMode = .add
+        entityLayer.addChild(orb)
 
-        let glow = SKSpriteNode(texture: glowTexture)
-        glow.size = CGSize(width: 26, height: 26)
-        glow.color = color
-        glow.colorBlendFactor = 1.0
-        glow.blendMode = .add
-        glow.alpha = 0.75
-        root.addChild(glow)
-
-        let dot = SKShapeNode(circleOfRadius: 5.5)
-        dot.fillColor = .white
-        dot.strokeColor = color
-        dot.lineWidth = 2.0
-        root.addChild(dot)
-
-        entityLayer.addChild(root)
         projectiles.append(ProjectileEntity(
-            node: root,
+            node: orb,
             pos: pos,
             vel: CGPoint(x: cos(angle) * speed, y: sin(angle) * speed),
             radius: 6.0,
-            life: 6.5,
+            life: 6.0,
             isPlayerSpark: false
         ))
     }
 
     private func spawnPlayerSpark(angle: CGFloat) {
-        let root = SKNode()
-        root.position = playerPos
-        root.zPosition = 26
+        let spark = SKSpriteNode(texture: starTexture)
+        spark.size = CGSize(width: 16, height: 16)
+        spark.position = playerPos
+        spark.zPosition = 26
+        spark.color = activeSkin.secondaryUIColor
+        spark.colorBlendFactor = 0.65
+        spark.blendMode = .add
+        entityLayer.addChild(spark)
 
-        let glow = SKSpriteNode(texture: glowTexture)
-        glow.size = CGSize(width: 24, height: 24)
-        glow.color = activeSkin.secondaryUIColor
-        glow.colorBlendFactor = 1.0
-        glow.blendMode = .add
-        root.addChild(glow)
-
-        let star = SKSpriteNode(texture: starTexture)
-        star.size = CGSize(width: 13, height: 13)
-        star.color = .white
-        star.colorBlendFactor = 1.0
-        star.blendMode = .add
-        root.addChild(star)
-
-        entityLayer.addChild(root)
-        let speed: CGFloat = 410
+        let speed: CGFloat = 420
         projectiles.append(ProjectileEntity(
-            node: root,
+            node: spark,
             pos: playerPos,
             vel: CGPoint(x: cos(angle) * speed, y: sin(angle) * speed),
             radius: 7.0,
             life: 2.6,
             isPlayerSpark: true,
-            damage: 1.0 + CGFloat(max(0, perkLevel(.homingSparks) - 1)) * 0.35
+            damage: baseDashDamage * (0.65 + CGFloat(max(0, perkLevel(.homingSparks) - 1)) * 0.25)
         ))
     }
 
@@ -2024,9 +2323,8 @@ final class NovaDashScene: SKScene {
             proj.life -= dt
 
             if proj.isPlayerSpark {
-                // Smooth homing toward closest active enemy
                 if let target = enemies
-                    .filter({ $0.spawnTimer <= 0 })
+                    .filter({ !$0.isDead && $0.spawnTimer <= 0 })
                     .min(by: { hypot($0.pos.x - proj.pos.x, $0.pos.y - proj.pos.y) < hypot($1.pos.x - proj.pos.x, $1.pos.y - proj.pos.y) }) {
                     let desired = atan2(target.pos.y - proj.pos.y, target.pos.x - proj.pos.x)
                     let cur = atan2(proj.vel.y, proj.vel.x)
@@ -2046,7 +2344,7 @@ final class NovaDashScene: SKScene {
             if !remove {
                 if proj.isPlayerSpark {
                     for enemy in Array(enemies) {
-                        guard enemy.spawnTimer <= 0 else { continue }
+                        guard !enemy.isDead, enemy.spawnTimer <= 0 else { continue }
                         if hypot(enemy.pos.x - proj.pos.x, enemy.pos.y - proj.pos.y) <= enemy.radius + proj.radius {
                             damageEnemy(enemy, amount: proj.damage, fromDash: false, isExplosion: false)
                             remove = true
@@ -2057,8 +2355,7 @@ final class NovaDashScene: SKScene {
                     let dist = hypot(proj.pos.x - playerPos.x, proj.pos.y - playerPos.y)
                     if dist <= playerRadius + proj.radius {
                         if isPlayerDashing {
-                            // Slice straight through orbs while dashing!
-                            spawnBurst(at: proj.pos, color: activeSkin.primaryUIColor, count: 6, speedRange: 60...150)
+                            spawnBurst(at: proj.pos, color: activeSkin.primaryUIColor, count: 4, speedRange: 60...130)
                             remove = true
                         } else {
                             damagePlayer(from: proj.pos)
@@ -2082,12 +2379,29 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    // MARK: - Stardust Motes
+    // MARK: - Stardust Motes (Hard-Capped for Smooth FPS)
 
-    private func spawnDustMotes(at pos: CGPoint, count: Int) {
-        for _ in 0..<count {
+    private func spawnDustMotes(at pos: CGPoint, totalValue: Int) {
+        guard totalValue > 0 else { return }
+        let room = max(0, maxActiveDustMotes - dustMotes.count)
+        let visualCount = min(room, min(6, totalValue))
+
+        if visualCount == 0 {
+            // Merge cleanly into existing mote or award directly — zero lag!
+            if let existing = dustMotes.last {
+                existing.value += totalValue
+            } else {
+                runDust += totalValue
+            }
+            return
+        }
+
+        let perMote = max(1, totalValue / visualCount)
+        let remainder = totalValue - perMote * visualCount
+
+        for idx in 0..<visualCount {
             let s = SKSpriteNode(texture: starTexture)
-            s.size = CGSize(width: 14, height: 14)
+            s.size = CGSize(width: 13, height: 13)
             s.color = UIColor(hex: 0xFFD966)
             s.colorBlendFactor = 1.0
             s.blendMode = .add
@@ -2095,19 +2409,19 @@ final class NovaDashScene: SKScene {
             s.zPosition = 16
             fxBackLayer.addChild(s)
 
-            let a = CGFloat.random(in: 0...(CGFloat.pi * 2))
-            let spd = CGFloat.random(in: 75...195)
+            let a = Self.safeRandom(0, CGFloat.pi * 2)
+            let spd = Self.safeRandom(75, 185)
             dustMotes.append(DustEntity(
                 node: s,
                 pos: pos,
                 vel: CGPoint(x: cos(a) * spd, y: sin(a) * spd),
-                value: 1
+                value: perMote + (idx == 0 ? remainder : 0)
             ))
         }
     }
 
     private func updateDust(dt: CGFloat) {
-        let magnetRadius: CGFloat = perkLevel(.magnetSurge) > 0 ? 900 : 125
+        let magnetRadius: CGFloat = perkLevel(.magnetSurge) > 0 ? 900 : (125 + CGFloat(upgLevel(.scoreMultiplier)) * 22)
         let bounds = arenaRect.insetBy(dx: 12, dy: 12)
 
         for i in (0..<dustMotes.count).reversed() {
@@ -2119,7 +2433,7 @@ final class NovaDashScene: SKScene {
             let dist = max(0.001, hypot(dx, dy))
 
             if dist < magnetRadius && isAlive {
-                let pull: CGFloat = perkLevel(.magnetSurge) > 0 ? 640 : 480
+                let pull: CGFloat = perkLevel(.magnetSurge) > 0 ? 640 : 490
                 mote.vel.x += (dx / dist * pull - mote.vel.x) * min(1, dt * 8.0)
                 mote.vel.y += (dy / dist * pull - mote.vel.y) * min(1, dt * 8.0)
             } else {
@@ -2135,12 +2449,10 @@ final class NovaDashScene: SKScene {
 
             if dist < playerRadius + 16 && isAlive {
                 runDust += mote.value
-                score += 15
+                score += Int(18.0 * Double(mote.value) * scoreRewardMultiplier)
                 mote.node.removeFromParent()
                 dustMotes.remove(at: i)
-                Task { @MainActor in
-                    SoundEngine.shared.playDust()
-                }
+                SoundEngine.shared.playDust()
             } else if mote.life <= 0 {
                 mote.node.removeFromParent()
                 dustMotes.remove(at: i)
@@ -2148,176 +2460,222 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    // MARK: - Wave Progression & Perks
+    // MARK: - Stage Progression, Location Victory & Perks
 
-    private func checkWaveProgression(dt: CGFloat) {
+    private func checkStageProgression(dt: CGFloat) {
         guard isAlive else { return }
 
-        if !waveClearPending {
+        if !stageClearPending {
             if enemies.isEmpty {
-                waveClearPending = true
-                waveDelayTimer = 0.95
+                stageClearPending = true
+                stageDelayTimer = 0.85
                 clearEnemyProjectiles()
-                // Vacuum remaining stardust immediately for satisfaction
+
                 for mote in dustMotes {
                     runDust += mote.value
                     mote.node.removeFromParent()
                 }
                 dustMotes.removeAll()
 
-                Task { @MainActor in
-                    HapticManager.shared.waveClear()
-                    SoundEngine.shared.playWaveClear()
-                }
+                let stageBonus = Int(Double(150 * stage) * scoreRewardMultiplier)
+                score += stageBonus
+                flushLiveBank()
+
+                HapticManager.shared.waveClear()
+                SoundEngine.shared.playWaveClear()
                 syncHUD(force: true)
             }
             return
         }
 
-        waveDelayTimer -= dt
-        guard waveDelayTimer <= 0, !waveTransitionTriggered else { return }
-        waveTransitionTriggered = true
+        stageDelayTimer -= dt
+        guard stageDelayTimer <= 0, !stageTransitionTriggered else { return }
+        stageTransitionTriggered = true
 
-        let wasBoss = (wave % 5 == 0)
-        let shouldDraftPerk = wasBoss || (wave % 2 == 0)
-        let choices = GameContent.pickPerkChoices(currentPerks: perks, count: 3, isBossReward: wasBoss)
+        if stage >= currentLocation.stagesCount {
+            isAlive = false
+            isAiming = false
+            hideAimVisuals()
+            let victoryBonus = Int(600.0 * scoreRewardMultiplier)
+            score += victoryBonus
+            flushLiveBank()
+
+            gameState?.finishRun(
+                locationID: currentLocation.id,
+                stageReached: stage,
+                victory: true,
+                scoreEarned: score,
+                maxCombo: maxCombo,
+                kills: kills,
+                dustEarned: runDust
+            )
+            return
+        }
+
+        let shouldDraftPerk = (stage == 2 || stage == 4)
+        let choices = GameContent.pickPerkChoices(currentPerks: perks, count: 3, isBossReward: stage == 4)
 
         if shouldDraftPerk && !choices.isEmpty {
             isSimPaused = true
             isAiming = false
             hideAimVisuals()
-            let kicker = wasBoss ? "БОСС ПОВЕРЖЕН • РЕДКАЯ НАГРАДА" : "ВОЛНА \(wave) ПРОЙДЕНА"
-            Task { @MainActor [weak self] in
-                self?.gameState?.presentPerkDraft(choices: choices, kicker: kicker)
-            }
+            saveProgressNow()
+            let kicker = stage == 4 ? "ПОДГОТОВКА К БОССУ" : "ЭТАП \(stage) ПРОЙДЕН"
+            gameState?.presentPerkDraft(choices: choices, kicker: kicker)
         } else {
-            Task { @MainActor [weak self] in
-                guard let self = self, self.isAlive else { return }
-                self.startWave(self.wave + 1)
-            }
+            startStage(stage + 1)
         }
     }
 
     // MARK: - HUD Sync
 
     private func syncHUD(force: Bool) {
-        let snapScore = score
-        let snapWave = wave
-        let snapCombo = combo
-        let snapHP = hp
-        let snapMaxHP = maxHP
-        let snapDash = dashCharge
-        let snapMaxDash = maxDashCharges
-        let snapDust = runDust
-        let snapPerks = perks
-
-        Task { @MainActor [weak self] in
-            guard let state = self?.gameState else { return }
-            if state.score != snapScore { state.score = snapScore }
-            if state.wave != snapWave { state.wave = snapWave }
-            if state.combo != snapCombo {
-                state.combo = snapCombo
-                if snapCombo >= 2 { state.comboPulseID += 1 }
-            }
-            if state.hp != snapHP { state.hp = snapHP }
-            if state.maxHP != snapMaxHP { state.maxHP = snapMaxHP }
-            if abs(state.dashCharge - snapDash) > 0.01 || force {
-                state.dashCharge = snapDash
-            }
-            if state.maxDashCharges != snapMaxDash { state.maxDashCharges = snapMaxDash }
-            if state.runDust != snapDust { state.runDust = snapDust }
-            if force {
-                state.activePerks = snapPerks
-            }
+        guard let state = gameState else { return }
+        if state.locationID != currentLocation.id { state.locationID = currentLocation.id }
+        if state.locationName != currentLocation.name { state.locationName = currentLocation.name }
+        if state.stage != stage { state.stage = stage }
+        if state.totalStages != currentLocation.stagesCount { state.totalStages = currentLocation.stagesCount }
+        if state.score != score { state.score = score }
+        if state.combo != combo {
+            state.combo = combo
+            if combo >= 2 { state.comboPulseID += 1 }
+        }
+        if state.hp != hp { state.hp = hp }
+        if state.maxHP != maxHP { state.maxHP = maxHP }
+        if abs(state.dashCharge - dashCharge) > 0.02 || force {
+            state.dashCharge = dashCharge
+        }
+        if state.maxDashCharges != maxDashCharges { state.maxDashCharges = maxDashCharges }
+        if state.runDust != runDust { state.runDust = runDust }
+        if force {
+            state.activePerks = perks
         }
     }
 
-    // MARK: - VFX Helpers
+    // MARK: - Zero-Allocation Pooled VFX Spawners
 
     private func addShake(_ amount: CGFloat) {
-        shakeStrength = min(16.0, max(shakeStrength, amount))
+        shakeStrength = min(14.0, max(shakeStrength, amount))
     }
 
     private func spawnBurst(at pos: CGPoint, color: UIColor, count: Int, speedRange: ClosedRange<CGFloat>) {
-        for _ in 0..<count {
-            let p = SKSpriteNode(texture: starTexture)
-            let dim = CGFloat.random(in: 5...12)
-            p.size = CGSize(width: dim, height: dim)
-            p.color = color
-            p.colorBlendFactor = 1.0
-            p.blendMode = .add
-            p.position = pos
-            fxFrontLayer.addChild(p)
+        guard !particlePool.isEmpty else { return }
+        let clampedCount = min(count, 16)
+        for _ in 0..<clampedCount {
+            let idx = particleCursor
+            particleCursor = (particleCursor + 1) % particlePool.count
+            let a = Self.safeRandom(0, CGFloat.pi * 2)
+            let spd = Self.safeRandom(speedRange.lowerBound, speedRange.upperBound)
+            let life = Self.safeRandom(0.20, 0.38)
+            let dim = Self.safeRandom(5.5, 10.5)
 
-            let a = CGFloat.random(in: 0...(CGFloat.pi * 2))
-            let dist = CGFloat.random(in: speedRange) * CGFloat.random(in: 0.22...0.45)
-            let dur = TimeInterval(CGFloat.random(in: 0.22...0.44))
-            let move = SKAction.moveBy(x: cos(a) * dist, y: sin(a) * dist, duration: dur)
-            move.timingMode = .easeOut
-            let fade = SKAction.fadeOut(withDuration: dur)
-            let shrink = SKAction.scale(to: 0.15, duration: dur)
-            p.run(SKAction.sequence([SKAction.group([move, fade, shrink]), SKAction.removeFromParent()]))
+            particlePool[idx].active = true
+            particlePool[idx].pos = pos
+            particlePool[idx].vx = cos(a) * spd
+            particlePool[idx].vy = sin(a) * spd
+            particlePool[idx].life = life
+            particlePool[idx].maxLife = life
+            particlePool[idx].baseSize = dim
+
+            let n = particlePool[idx].node
+            n.position = pos
+            n.color = color
+            n.alpha = 1.0
+            n.size = CGSize(width: dim, height: dim)
+            n.isHidden = false
         }
     }
 
-    private func spawnRing(at pos: CGPoint, color: UIColor, startR: CGFloat, endR: CGFloat, duration: TimeInterval, lineWidth: CGFloat = 2.6) {
-        let ring = SKShapeNode(circleOfRadius: startR)
-        ring.position = pos
-        ring.fillColor = .clear
-        ring.strokeColor = color
-        ring.lineWidth = lineWidth
-        ring.blendMode = .add
-        fxFrontLayer.addChild(ring)
+    private func spawnRing(at pos: CGPoint, color: UIColor, startR: CGFloat, endR: CGFloat, duration: TimeInterval) {
+        guard !ringPool.isEmpty else { return }
+        let idx = ringCursor
+        ringCursor = (ringCursor + 1) % ringPool.count
 
-        let scaleFactor = endR / max(1, startR)
-        let expand = SKAction.scale(to: scaleFactor, duration: duration)
-        expand.timingMode = .easeOut
-        let fade = SKAction.fadeOut(withDuration: duration)
-        ring.run(SKAction.sequence([SKAction.group([expand, fade]), SKAction.removeFromParent()]))
+        let startDim = max(12, startR * 2.0)
+        let endDim = max(startDim + 8, endR * 2.0)
+        let dur = CGFloat(duration)
+
+        ringPool[idx].active = true
+        ringPool[idx].life = dur
+        ringPool[idx].maxLife = dur
+        ringPool[idx].startSize = startDim
+        ringPool[idx].endSize = endDim
+
+        let n = ringPool[idx].node
+        n.position = pos
+        n.color = color
+        n.alpha = 0.88
+        n.size = CGSize(width: startDim, height: startDim)
+        n.isHidden = false
     }
 
     private func spawnLightningArc(from a: CGPoint, to b: CGPoint) {
-        let path = CGMutablePath()
-        path.move(to: a)
-        let steps = 5
-        for i in 1..<steps {
+        guard !boltPool.isEmpty else { return }
+        let steps = 4
+        var prev = a
+        for i in 1...steps {
             let t = CGFloat(i) / CGFloat(steps)
-            let mx = a.x + (b.x - a.x) * t + CGFloat.random(in: -14...14)
-            let my = a.y + (b.y - a.y) * t + CGFloat.random(in: -14...14)
-            path.addLine(to: CGPoint(x: mx, y: my))
+            let next: CGPoint = (i == steps)
+                ? b
+                : CGPoint(
+                    x: a.x + (b.x - a.x) * t + Self.safeRandom(-12, 12),
+                    y: a.y + (b.y - a.y) * t + Self.safeRandom(-12, 12)
+                )
+            let dx = next.x - prev.x
+            let dy = next.y - prev.y
+            let len = max(2, hypot(dx, dy))
+
+            let idx = boltCursor
+            boltCursor = (boltCursor + 1) % boltPool.count
+            boltPool[idx].active = true
+            boltPool[idx].life = 0.16
+            boltPool[idx].maxLife = 0.16
+
+            let seg = boltPool[idx].node
+            seg.position = prev
+            seg.zRotation = atan2(dy, dx)
+            seg.size = CGSize(width: len, height: 3.8)
+            seg.alpha = 1.0
+            seg.isHidden = false
+            prev = next
         }
-        path.addLine(to: b)
-
-        let bolt = SKShapeNode(path: path)
-        bolt.strokeColor = UIColor(hex: 0x7DF9FF)
-        bolt.lineWidth = 3.0
-        bolt.glowWidth = 5.0
-        bolt.blendMode = .add
-        fxFrontLayer.addChild(bolt)
-
-        bolt.run(SKAction.sequence([SKAction.fadeOut(withDuration: 0.18), SKAction.removeFromParent()]))
     }
 
-    private func spawnFloatingText(_ text: String, at pos: CGPoint, color: UIColor, size: CGFloat) {
-        let lbl = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+    private func spawnFloatingText(_ text: String, at pos: CGPoint, color: UIColor, size: CGFloat, priority: Bool = false) {
+        guard !labelPool.isEmpty else { return }
+        // Throttle non-priority score popups during massive chain explosions so CoreText never stutters
+        if !priority && elapsedRealTime - lastScorePopupTime < 0.075 {
+            return
+        }
+        if !priority {
+            lastScorePopupTime = elapsedRealTime
+        }
+
+        let idx = labelCursor
+        labelCursor = (labelCursor + 1) % labelPool.count
+
+        let startY = pos.y + 12
+        labelPool[idx].active = true
+        labelPool[idx].life = 0.56
+        labelPool[idx].maxLife = 0.56
+        labelPool[idx].startY = startY
+
+        let lbl = labelPool[idx].node
         lbl.text = text
         lbl.fontSize = size
         lbl.fontColor = color
-        lbl.position = CGPoint(x: pos.x, y: pos.y + 12)
-        lbl.zPosition = 40
-        fxFrontLayer.addChild(lbl)
-
-        let rise = SKAction.moveBy(x: 0, y: 34, duration: 0.62)
-        rise.timingMode = .easeOut
-        let fade = SKAction.sequence([SKAction.wait(forDuration: 0.28), SKAction.fadeOut(withDuration: 0.34)])
-        lbl.run(SKAction.sequence([SKAction.group([rise, fade]), SKAction.removeFromParent()]))
+        lbl.position = CGPoint(x: pos.x, y: startY)
+        lbl.alpha = 1.0
+        lbl.isHidden = false
     }
 
-    private func drawRayLine(_ node: SKShapeNode, from origin: CGPoint, angle: CGFloat, length: CGFloat) {
-        let path = CGMutablePath()
-        path.move(to: origin)
-        path.addLine(to: CGPoint(x: origin.x + cos(angle) * length, y: origin.y + sin(angle) * length))
-        node.path = path
+    private func positionBeam(_ beam: SKSpriteNode, from origin: CGPoint, angle: CGFloat, thickness: CGFloat, color: UIColor, alpha: CGFloat) {
+        beam.position = origin
+        beam.zRotation = angle
+        beam.size = CGSize(width: 900, height: thickness)
+        beam.color = color
+        beam.alpha = alpha
+        beam.isHidden = false
     }
 
     private func pointToRayDistance(point: CGPoint, origin: CGPoint, angle: CGFloat) -> CGFloat {
@@ -2332,8 +2690,8 @@ final class NovaDashScene: SKScene {
 
     private func clearAllEntities() {
         for e in enemies {
-            e.laserLine?.removeFromParent()
-            for l in e.bossLaserNodes { l.removeFromParent() }
+            e.laserSprite?.removeFromParent()
+            for b in e.bossLaserSprites { b.removeFromParent() }
             e.rootNode.removeFromParent()
         }
         enemies.removeAll()
@@ -2348,7 +2706,7 @@ final class NovaDashScene: SKScene {
         bladeEmbers.removeAll()
     }
 
-    // MARK: - Colors & Geometry Builders
+    // MARK: - Colors, Math & Pre-Baked Textures
 
     private func defaultEnemyStroke(_ kind: EnemyKind) -> UIColor {
         switch kind {
@@ -2363,12 +2721,11 @@ final class NovaDashScene: SKScene {
         }
     }
 
-    private func defaultEnemyFill(_ kind: EnemyKind) -> UIColor {
-        switch kind {
-        case .novaBomb: return UIColor(hex: 0xFF6B35, alpha: 0.34)
-        case .boss:     return UIColor(hex: 0x5B1038, alpha: 0.55)
-        default:        return defaultEnemyStroke(kind).withAlphaComponent(0.24)
-        }
+    private static func safeRandom(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+        let lo = min(a, b)
+        let hi = max(a, b)
+        if hi - lo < 0.0001 { return lo }
+        return CGFloat.random(in: lo...hi)
     }
 
     private static func normalizeAngle(_ a: CGFloat) -> CGFloat {
@@ -2432,8 +2789,102 @@ final class NovaDashScene: SKScene {
         return p
     }
 
+    private static func makePolygonSpriteTexture(
+        path: CGPath,
+        stroke: UIColor,
+        fill: UIColor,
+        coreRadius: CGFloat,
+        coreColor: UIColor,
+        lineWidth: CGFloat,
+        canvasDim: CGFloat
+    ) -> SKTexture {
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: canvasDim, height: canvasDim), format: fmt)
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: canvasDim * 0.5, y: canvasDim * 0.5)
+            cg.scaleBy(x: 1, y: -1)
+
+            cg.addPath(path)
+            cg.setFillColor(fill.cgColor)
+            cg.fillPath()
+
+            cg.addPath(path)
+            cg.setStrokeColor(stroke.cgColor)
+            cg.setLineWidth(lineWidth)
+            cg.setLineJoin(.round)
+            cg.strokePath()
+
+            if coreRadius > 0 {
+                let r = CGRect(x: -coreRadius, y: -coreRadius, width: coreRadius * 2, height: coreRadius * 2)
+                cg.setFillColor(coreColor.cgColor)
+                cg.fillEllipse(in: r)
+            }
+        }
+        return SKTexture(image: img)
+    }
+
+    private static func makeStarSpriteTexture(
+        points: Int, outerR: CGFloat, innerR: CGFloat, stroke: UIColor, fill: UIColor, lineWidth: CGFloat, canvasDim: CGFloat
+    ) -> SKTexture {
+        return makePolygonSpriteTexture(
+            path: makeStarPath(points: points, outerR: outerR, innerR: innerR),
+            stroke: stroke,
+            fill: fill,
+            coreRadius: 0,
+            coreColor: .clear,
+            lineWidth: lineWidth,
+            canvasDim: canvasDim
+        )
+    }
+
+    private static func makeShieldArcTexture() -> SKTexture {
+        let dim: CGFloat = 68
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 2.0
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: dim, height: dim), format: fmt)
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: dim * 0.5, y: dim * 0.5)
+            cg.scaleBy(x: 1, y: -1)
+            let arc = UIBezierPath(arcCenter: .zero, radius: 26, startAngle: -1.31, endAngle: 1.31, clockwise: true)
+            cg.addPath(arc.cgPath)
+            cg.setStrokeColor(UIColor(hex: 0xFFD24D, alpha: 0.35).cgColor)
+            cg.setLineWidth(9.0)
+            cg.setLineCap(.round)
+            cg.strokePath()
+
+            cg.addPath(arc.cgPath)
+            cg.setStrokeColor(UIColor(hex: 0xFFD24D).cgColor)
+            cg.setLineWidth(4.0)
+            cg.setLineCap(.round)
+            cg.strokePath()
+        }
+        return SKTexture(image: img)
+    }
+
+    private static func makeOrbTexture() -> SKTexture {
+        let dim: CGFloat = 48
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: dim, height: dim))
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let c = CGPoint(x: dim * 0.5, y: dim * 0.5)
+            let colors = [
+                UIColor.white.cgColor,
+                UIColor.white.withAlphaComponent(0.75).cgColor,
+                UIColor.white.withAlphaComponent(0.0).cgColor
+            ] as CFArray
+            let locs: [CGFloat] = [0.0, 0.38, 1.0]
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: locs) {
+                cg.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: dim * 0.5, options: [])
+            }
+        }
+        return SKTexture(image: img)
+    }
+
     private static func makeRadialGlowTexture() -> SKTexture {
-        let dim: CGFloat = 128
+        let dim: CGFloat = 96
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: dim, height: dim))
         let img = renderer.image { ctx in
             let cg = ctx.cgContext
@@ -2452,7 +2903,7 @@ final class NovaDashScene: SKScene {
     }
 
     private static func makeSparkTexture() -> SKTexture {
-        let dim: CGFloat = 64
+        let dim: CGFloat = 48
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: dim, height: dim))
         let img = renderer.image { ctx in
             let cg = ctx.cgContext
@@ -2467,6 +2918,43 @@ final class NovaDashScene: SKScene {
             p.closeSubpath()
             cg.addPath(p)
             cg.fillPath()
+        }
+        return SKTexture(image: img)
+    }
+
+    private static func makeRingTexture() -> SKTexture {
+        let dim: CGFloat = 96
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: dim, height: dim))
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let rect = CGRect(x: 8, y: 8, width: dim - 16, height: dim - 16)
+            cg.setStrokeColor(UIColor.white.withAlphaComponent(0.32).cgColor)
+            cg.setLineWidth(9)
+            cg.strokeEllipse(in: rect)
+            cg.setStrokeColor(UIColor.white.cgColor)
+            cg.setLineWidth(3.5)
+            cg.strokeEllipse(in: rect)
+        }
+        return SKTexture(image: img)
+    }
+
+    private static func makeBeamTexture() -> SKTexture {
+        let w: CGFloat = 16
+        let h: CGFloat = 24
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h))
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let colors = [
+                UIColor.white.withAlphaComponent(0.0).cgColor,
+                UIColor.white.withAlphaComponent(0.85).cgColor,
+                UIColor.white.withAlphaComponent(1.0).cgColor,
+                UIColor.white.withAlphaComponent(0.85).cgColor,
+                UIColor.white.withAlphaComponent(0.0).cgColor
+            ] as CFArray
+            let locs: [CGFloat] = [0.0, 0.35, 0.5, 0.65, 1.0]
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: locs) {
+                cg.drawLinearGradient(grad, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: h), options: [])
+            }
         }
         return SKTexture(image: img)
     }

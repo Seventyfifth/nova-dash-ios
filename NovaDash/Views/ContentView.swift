@@ -7,7 +7,9 @@ struct SpriteKitCanvasView: UIViewRepresentable {
     func makeUIView(context: Context) -> SKView {
         let view = SKView()
         view.backgroundColor = UIColor(hex: 0x050712)
+        view.allowsTransparency = false
         view.ignoresSiblingOrder = true
+        view.shouldCullNonVisibleNodes = true
         view.isMultipleTouchEnabled = false
         view.preferredFramesPerSecond = 120
         view.presentScene(scene)
@@ -60,19 +62,50 @@ struct ContentView: View {
                         .transition(.opacity)
                 }
 
-                // Game Over modal
-                if gameState.phase == .gameOver {
-                    GameOverOverlayView(gameState: gameState)
+                // Victory or Game Over summary modal
+                if gameState.phase == .gameOver || gameState.phase == .stageVictory {
+                    RunSummaryOverlayView(gameState: gameState, store: store)
                         .transition(.opacity)
                 }
 
-                // Secondary sheets (Hangar / How-to-Play)
-                if gameState.activeSheet == .hangar {
+                // Secondary sheets (Upgrades / Locations / Hangar / How-to-Play)
+                switch gameState.activeSheet {
+                case .upgrades:
+                    UpgradesModalView(gameState: gameState, store: store)
+                        .transition(.opacity)
+                case .locations:
+                    LocationsModalView(gameState: gameState, store: store)
+                        .transition(.opacity)
+                case .hangar:
                     HangarModalView(gameState: gameState, store: store)
                         .transition(.opacity)
-                } else if gameState.activeSheet == .howToPlay {
+                case .howToPlay:
                     HowToPlayModalView(gameState: gameState)
                         .transition(.opacity)
+                case .none:
+                    EmptyView()
+                }
+
+                // Floating Unlock Toast
+                if let toast = gameState.unlockToastMessage {
+                    VStack {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .foregroundColor(Color(hex: 0xFFD24D))
+                            Text(toast)
+                                .font(.system(size: 13.5, weight: .heavy, design: .rounded))
+                                .foregroundColor(.white)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(Color(hex: 0x1A1035, opacity: 0.94), in: Capsule())
+                        .overlay(Capsule().stroke(Color(hex: 0xFFBE2E, opacity: 0.72), lineWidth: 1.3))
+                        .shadow(color: Color(hex: 0xFFBE2E, opacity: 0.38), radius: 14)
+                        .padding(.top, 12)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
             .onAppear {
@@ -85,8 +118,11 @@ struct ContentView: View {
                 updateSceneInsets(geo)
             }
             .onChange(of: scenePhase) { newPhase in
-                if newPhase != .active && gameState.phase == .playing {
-                    gameState.pauseGame()
+                if newPhase != .active {
+                    scene.saveProgressNow()
+                    if gameState.phase == .playing {
+                        gameState.pauseGame()
+                    }
                 }
             }
         }

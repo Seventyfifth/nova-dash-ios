@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -28,13 +29,84 @@ enum GamePhase: Equatable {
     case playing
     case paused
     case perkDraft
+    case stageVictory
     case gameOver
 }
 
 enum ActiveSheet: Equatable {
     case none
+    case upgrades
+    case locations
     case hangar
     case howToPlay
+}
+
+// MARK: - Permanent Upgrades (Bought with Points)
+
+enum UpgradeID: String, CaseIterable, Identifiable, Codable, Hashable {
+    case attackPower
+    case shieldArmor
+    case dashEnergy
+    case chronoCore
+    case ricochetForce
+    case plasmaRadius
+    case staticArc
+    case scoreMultiplier
+
+    var id: String { rawValue }
+}
+
+struct UpgradeDefinition: Identifiable {
+    let id: UpgradeID
+    let name: String
+    let symbol: String
+    let accentHex: UInt32
+    let baseCost: Int
+    let costGrowth: Double
+    let shortEffect: (Int) -> String
+    let nextEffect: (Int) -> String
+
+    func cost(forCurrentLevel level: Int) -> Int {
+        let raw = Double(baseCost) * pow(costGrowth, Double(level))
+        return max(baseCost, Int((raw / 10.0).rounded()) * 10)
+    }
+}
+
+// MARK: - Locations (Campaign Worlds)
+
+struct LocationDefinition: Identifiable, Equatable {
+    let id: Int // 1...6
+    let name: String
+    let subtitle: String
+    let stagesCount: Int
+    let maxUpgradeCap: Int
+    let enemyHPMult: Double
+    let enemySpeedMult: Double
+    let rewardMult: Double
+    let bossName: String
+    let nebulaHex: UInt32
+    let accentHex: UInt32
+    let borderHex: UInt32
+
+    var accentColor: Color { Color(hex: accentHex) }
+    var nebulaUIColor: UIColor { UIColor(hex: nebulaHex) }
+    var borderUIColor: UIColor { UIColor(hex: borderHex, alpha: 0.30) }
+}
+
+// MARK: - Crash-Safe Run Snapshot
+
+struct SavedRunSnapshot: Codable, Equatable {
+    let locationID: Int
+    let stage: Int
+    let runScore: Int
+    let runDust: Int
+    let hp: Int
+    let maxHP: Int
+    let kills: Int
+    let maxCombo: Int
+    let dashCharge: Double
+    let activePerks: [String: Int]
+    let savedAt: TimeInterval
 }
 
 // MARK: - Skins
@@ -59,7 +131,7 @@ struct CoreSkin: Identifiable, Equatable {
     var accentColor: Color { Color(hex: accentHex) }
 }
 
-// MARK: - Perks
+// MARK: - In-Run Perks
 
 enum PerkRarity: String {
     case common
@@ -115,7 +187,7 @@ struct PerkDefinition: Identifiable {
     let descriptionForLevel: (Int) -> String
 }
 
-// MARK: - Enemies & Waves
+// MARK: - Enemies & Stages
 
 enum EnemyKind {
     case shard
@@ -128,7 +200,7 @@ enum EnemyKind {
     case boss
 }
 
-struct WaveEnemySpawn {
+struct StageEnemySpawn {
     let kind: EnemyKind
     let bossTier: Int
     let bossName: String
@@ -140,28 +212,266 @@ struct WaveEnemySpawn {
     }
 }
 
-struct WaveSpec {
-    let wave: Int
+struct StageSpec {
+    let location: LocationDefinition
+    let stage: Int // 1...5
     let isBoss: Bool
-    let bossName: String
-    let bossTier: Int
-    let spawns: [WaveEnemySpawn]
+    let spawns: [StageEnemySpawn]
 }
 
 // MARK: - Run Summary
 
 struct RunResult: Equatable {
-    let score: Int
-    let wave: Int
+    let locationID: Int
+    let locationName: String
+    let stageReached: Int
+    let totalStages: Int
+    let victory: Bool
+    let scoreEarned: Int
     let maxCombo: Int
     let kills: Int
     let dustEarned: Int
     let isNewRecord: Bool
+    let unlockedNextLocationName: String?
 }
 
 // MARK: - Game Content Catalog
 
 enum GameContent {
+    static let absoluteMaxUpgradeLevel = 20
+
+    static let locations: [LocationDefinition] = [
+        LocationDefinition(
+            id: 1,
+            name: "Пояс Осколков",
+            subtitle: "Орбитальный сектор • Базовая угроза",
+            stagesCount: 5,
+            maxUpgradeCap: 3,
+            enemyHPMult: 1.0,
+            enemySpeedMult: 1.0,
+            rewardMult: 1.0,
+            bossName: "ЯДРО ЗАТМЕНИЯ",
+            nebulaHex: 0x162C6E,
+            accentHex: 0x00F0FF,
+            borderHex: 0x38BDF8
+        ),
+        LocationDefinition(
+            id: 2,
+            name: "Янтарный Реактор",
+            subtitle: "Раскалённые пушки и щитовые стражи",
+            stagesCount: 5,
+            maxUpgradeCap: 6,
+            enemyHPMult: 1.85,
+            enemySpeedMult: 1.12,
+            rewardMult: 1.85,
+            bossName: "СОЛНЕЧНЫЙ СТРАЖ",
+            nebulaHex: 0x5A2C0A,
+            accentHex: 0xFFAE2B,
+            borderHex: 0xFFB84D
+        ),
+        LocationDefinition(
+            id: 3,
+            name: "Неоновая Бездна",
+            subtitle: "Лазерные снайперы и плотные рои",
+            stagesCount: 5,
+            maxUpgradeCap: 9,
+            enemyHPMult: 3.1,
+            enemySpeedMult: 1.24,
+            rewardMult: 3.2,
+            bossName: "ТИТАН ПРИЗМЫ",
+            nebulaHex: 0x520F46,
+            accentHex: 0xFF3BA7,
+            borderHex: 0xFF5EB8
+        ),
+        LocationDefinition(
+            id: 4,
+            name: "Изумрудный Разлом",
+            subtitle: "Элитные сплиттеры и цепные мины",
+            stagesCount: 5,
+            maxUpgradeCap: 12,
+            enemyHPMult: 4.9,
+            enemySpeedMult: 1.35,
+            rewardMult: 5.5,
+            bossName: "ИЗУМРУДНЫЙ ЖНЕЦ",
+            nebulaHex: 0x0A4A36,
+            accentHex: 0x26F7A8,
+            borderHex: 0x34D399
+        ),
+        LocationDefinition(
+            id: 5,
+            name: "Шторм Пустоты",
+            subtitle: "Сверхбыстрые враги и ураганный огонь",
+            stagesCount: 5,
+            maxUpgradeCap: 15,
+            enemyHPMult: 7.8,
+            enemySpeedMult: 1.46,
+            rewardMult: 9.2,
+            bossName: "АРХОНТ ПУСТОТЫ",
+            nebulaHex: 0x2F1166,
+            accentHex: 0xA855F7,
+            borderHex: 0xC084FC
+        ),
+        LocationDefinition(
+            id: 6,
+            name: "Сердце Сверхновой",
+            subtitle: "Финальная цитадель • Максимальная мощь",
+            stagesCount: 5,
+            maxUpgradeCap: 20,
+            enemyHPMult: 12.0,
+            enemySpeedMult: 1.58,
+            rewardMult: 15.0,
+            bossName: "ПОЖИРАТЕЛЬ ЗВЁЗД",
+            nebulaHex: 0x5C1515,
+            accentHex: 0xFFD24D,
+            borderHex: 0xFBBF24
+        )
+    ]
+
+    static func location(for id: Int) -> LocationDefinition {
+        locations.first(where: { $0.id == id }) ?? locations[0]
+    }
+
+    static let upgrades: [UpgradeDefinition] = [
+        UpgradeDefinition(
+            id: .attackPower,
+            name: "Сила удара",
+            symbol: "bolt.horizontal.fill",
+            accentHex: 0xFF4D6D,
+            baseCost: 140,
+            costGrowth: 1.44,
+            shortEffect: { lvl in
+                let dmg = 1.0 + Double(lvl) * 0.55
+                return String(format: "Урон рывка: %.1f", dmg)
+            },
+            nextEffect: { _ in "+0.55 к урону рывка" }
+        ),
+        UpgradeDefinition(
+            id: .shieldArmor,
+            name: "Броня ядра",
+            symbol: "shield.fill",
+            accentHex: 0x38BDF8,
+            baseCost: 160,
+            costGrowth: 1.46,
+            shortEffect: { lvl in
+                let shields = 4 + (lvl + 1) / 3
+                let grace = 1.2 + Double(lvl) * 0.08
+                return String(format: "%d щит. • %.1fс защита", shields, grace)
+            },
+            nextEffect: { lvl in
+                let nextShield = ((lvl + 2) / 3) > ((lvl + 1) / 3)
+                return nextShield ? "+1 макс. щит и +0.08с защиты" : "+0.08с неуязвимости после удара"
+            }
+        ),
+        UpgradeDefinition(
+            id: .dashEnergy,
+            name: "Реактор рывков",
+            symbol: "flame.fill",
+            accentHex: 0x00F0FF,
+            baseCost: 150,
+            costGrowth: 1.45,
+            shortEffect: { lvl in
+                let charges = 3 + (lvl >= 6 ? 1 : 0) + (lvl >= 12 ? 1 : 0)
+                let pct = lvl * 12
+                return "\(charges) зар. • +\(pct)% скорость"
+            },
+            nextEffect: { lvl in
+                if lvl + 1 == 6 || lvl + 1 == 12 {
+                    return "+1 доп. заряд рывка и +12% зарядки!"
+                }
+                return "+12% к скорости заряда рывков"
+            }
+        ),
+        UpgradeDefinition(
+            id: .chronoCore,
+            name: "Хроно-ядро",
+            symbol: "hourglass",
+            accentHex: 0xA855F7,
+            baseCost: 130,
+            costGrowth: 1.43,
+            shortEffect: { lvl in
+                let bounces = lvl >= 3 ? 2 : 1
+                let pct = lvl * 10
+                return "\(bounces) отск. прицел • +\(pct)% время"
+            },
+            nextEffect: { lvl in
+                if lvl + 1 == 3 {
+                    return "Открывает 2-й рикошет в прицеле!"
+                }
+                return "+10% к длительности замедления"
+            }
+        ),
+        UpgradeDefinition(
+            id: .ricochetForce,
+            name: "Мощь рикошета",
+            symbol: "arrow.triangle.2.circlepath",
+            accentHex: 0xFFBE2E,
+            baseCost: 145,
+            costGrowth: 1.44,
+            shortEffect: { lvl in
+                let bonus = 35 + lvl * 18
+                return "+\(bonus)% урон за отскок"
+            },
+            nextEffect: { lvl in
+                if lvl + 1 == 4 {
+                    return "+18% урона + ударная волна от стен!"
+                }
+                return "+18% к бонусному урону рикошета"
+            }
+        ),
+        UpgradeDefinition(
+            id: .plasmaRadius,
+            name: "Плазменная аура",
+            symbol: "circle.dashed",
+            accentHex: 0xFF3BA7,
+            baseCost: 135,
+            costGrowth: 1.43,
+            shortEffect: { lvl in
+                let pct = lvl * 6
+                let pierce = lvl >= 5 ? " • Пробой щита" : ""
+                return "+\(pct)% радиус удара\(pierce)"
+            },
+            nextEffect: { lvl in
+                if lvl + 1 == 5 {
+                    return "+6% радиуса + пробитие щитов Стражей!"
+                }
+                return "+6% к радиусу поражения рывка"
+            }
+        ),
+        UpgradeDefinition(
+            id: .staticArc,
+            name: "Разряд Теслы",
+            symbol: "bolt.fill",
+            accentHex: 0x67E8F9,
+            baseCost: 170,
+            costGrowth: 1.46,
+            shortEffect: { lvl in
+                if lvl == 0 { return "Не открыто" }
+                let dmg = 0.4 + Double(lvl) * 0.35
+                return String(format: "Молния при ударе (%.1f ур.)", dmg)
+            },
+            nextEffect: { lvl in
+                lvl == 0 ? "Бьёт молнией соседа при каждом ударе" : "+0.35 урона пассивной молнии"
+            }
+        ),
+        UpgradeDefinition(
+            id: .scoreMultiplier,
+            name: "Звёздный магнит",
+            symbol: "sparkle",
+            accentHex: 0x26F7A8,
+            baseCost: 120,
+            costGrowth: 1.42,
+            shortEffect: { lvl in
+                let pct = lvl * 18
+                return "+\(pct)% к очкам и пыли"
+            },
+            nextEffect: { _ in "+18% ко всем очкам и звёздной пыли" }
+        )
+    ]
+
+    static func upgrade(for id: UpgradeID) -> UpgradeDefinition {
+        upgrades.first(where: { $0.id == id }) ?? upgrades[0]
+    }
+
     static let skins: [CoreSkin] = [
         CoreSkin(
             id: "solaris",
@@ -264,7 +574,7 @@ enum GameContent {
             maxStack: 3,
             descriptionForLevel: { lvl in
                 lvl == 0
-                ? "Глубже замедление, прогноз 2 рикошетов и +35% к урону отскока."
+                ? "Глубже замедление, 2 отскока в прицеле и +35% к урону рикошета."
                 : "Ещё дольше замедление и +\(35 * (lvl + 1))% к урону рикошета."
             }
         ),
@@ -300,8 +610,8 @@ enum GameContent {
             maxStack: 2,
             descriptionForLevel: { lvl in
                 lvl == 0
-                ? "Комбо x5 восстанавливает +1 щит (1 раз за волну)."
-                : "Порог лечения снижен до комбо x4 (1 раз за волну)."
+                ? "Комбо x5 восстанавливает +1 щит (1 раз за этап)."
+                : "Порог лечения снижен до комбо x4 (1 раз за этап)."
             }
         ),
         PerkDefinition(
@@ -312,8 +622,8 @@ enum GameContent {
             maxStack: 3,
             descriptionForLevel: { lvl in
                 lvl == 0
-                ? "+1 к базовому урону рывка, шире аура и пробитие щитов Стражей."
-                : "Ещё +1 к урону рывка и увеличенный радиус удара."
+                ? "+35% к урону рывка, шире аура и пробитие щитов Стражей."
+                : "Ещё +35% к урону рывка и увеличенный радиус удара."
             }
         ),
         PerkDefinition(
@@ -324,8 +634,8 @@ enum GameContent {
             maxStack: 3,
             descriptionForLevel: { lvl in
                 lvl == 0
-                ? "Притягивает звёздную пыль со всей арены и ускоряет рывки на +30%."
-                : "Ускоряет заряд рывков ещё на +25% и даёт бонус к пыли."
+                ? "Притягивает пыль со всей арены и ускоряет рывки на +30%."
+                : "Ускоряет заряд рывков ещё на +25% и даёт бонус к очкам."
             }
         ),
         PerkDefinition(
@@ -365,6 +675,7 @@ enum GameContent {
                 }
             }
             let total = weights.reduce(0, +)
+            guard total > 0 else { break }
             var roll = Double.random(in: 0..<total)
             var chosenIndex = 0
             for (idx, w) in weights.enumerated() {
@@ -379,98 +690,61 @@ enum GameContent {
         return result
     }
 
-    static let bossNames = [
-        "ЯДРО ЗАТМЕНИЯ",
-        "ТИТАН ПРИЗМЫ",
-        "АРХОНТ ПУСТОТЫ",
-        "ПОЖИРАТЕЛЬ ЗВЁЗД"
-    ]
+    static func generateStage(locationID: Int, stage: Int) -> StageSpec {
+        let loc = location(for: locationID)
+        let clampedStage = max(1, min(loc.stagesCount, stage))
+        let isBoss = clampedStage == loc.stagesCount
 
-    static func generateWave(_ wave: Int) -> WaveSpec {
-        if wave % 5 == 0 {
-            let tier = max(1, wave / 5)
-            let name = bossNames[(tier - 1) % bossNames.count]
-            return WaveSpec(
-                wave: wave,
-                isBoss: true,
-                bossName: name,
-                bossTier: tier,
-                spawns: [
-                    WaveEnemySpawn(.boss, bossTier: tier, bossName: name),
-                    WaveEnemySpawn(.novaBomb),
-                    WaveEnemySpawn(.shard),
-                    WaveEnemySpawn(.shard)
-                ]
-            )
+        if isBoss {
+            var bossSpawns: [StageEnemySpawn] = [
+                StageEnemySpawn(.boss, bossTier: loc.id, bossName: loc.bossName),
+                StageEnemySpawn(.novaBomb),
+                StageEnemySpawn(.shard),
+                StageEnemySpawn(.shard)
+            ]
+            if loc.id >= 3 {
+                bossSpawns.append(StageEnemySpawn(.spinner))
+            }
+            if loc.id >= 5 {
+                bossSpawns.append(StageEnemySpawn(.novaBomb))
+            }
+            return StageSpec(location: loc, stage: clampedStage, isBoss: true, spawns: bossSpawns)
         }
 
-        var spawns: [WaveEnemySpawn] = []
-        switch wave {
-        case 1:
-            spawns = [
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.novaBomb)
-            ]
-        case 2:
-            spawns = [
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.spinner),
-                WaveEnemySpawn(.spinner),
-                WaveEnemySpawn(.novaBomb)
-            ]
-        case 3:
-            spawns = [
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.aegis),
-                WaveEnemySpawn(.aegis),
-                WaveEnemySpawn(.spinner),
-                WaveEnemySpawn(.novaBomb)
-            ]
-        case 4:
-            spawns = [
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.shard),
-                WaveEnemySpawn(.sniper),
-                WaveEnemySpawn(.splitter),
-                WaveEnemySpawn(.spinner),
-                WaveEnemySpawn(.aegis),
-                WaveEnemySpawn(.novaBomb)
-            ]
-        default:
-            let totalBudget = min(26.0, 6.0 + Double(wave) * 1.45)
-            let shardCount = min(8, 3 + Int(Double(wave) * 0.45))
-            for _ in 0..<shardCount {
-                spawns.append(WaveEnemySpawn(.shard))
-            }
-            let specials: [EnemyKind] = [.spinner, .aegis, .sniper, .splitter]
-            var remaining = totalBudget - Double(shardCount)
-            while remaining > 0 {
-                let kind = specials.randomElement() ?? .spinner
-                let cost = (kind == .sniper || kind == .aegis) ? 2.0 : 1.65
-                spawns.append(WaveEnemySpawn(kind))
-                remaining -= cost
-            }
-            let bombCount = wave >= 8 ? 2 : 1
-            for _ in 0..<bombCount {
-                spawns.append(WaveEnemySpawn(.novaBomb))
-            }
+        var spawns: [StageEnemySpawn] = []
+        let locIndex = loc.id
+
+        // Tailored composition per location + stage
+        let shardCount = 3 + clampedStage + (locIndex >= 4 ? 1 : 0)
+        for _ in 0..<shardCount {
+            spawns.append(StageEnemySpawn(.shard))
         }
 
-        return WaveSpec(
-            wave: wave,
-            isBoss: false,
-            bossName: "",
-            bossTier: 0,
-            spawns: spawns
-        )
+        if clampedStage >= 2 || locIndex >= 2 {
+            let spinners = min(4, 1 + (clampedStage / 2) + (locIndex >= 3 ? 1 : 0))
+            for _ in 0..<spinners { spawns.append(StageEnemySpawn(.spinner)) }
+        }
+
+        if clampedStage >= 3 || locIndex >= 2 {
+            let aegisCount = min(3, (clampedStage >= 3 ? 1 : 0) + (locIndex >= 2 ? 1 : 0))
+            for _ in 0..<aegisCount { spawns.append(StageEnemySpawn(.aegis)) }
+        }
+
+        if clampedStage >= 3 && locIndex >= 2 || clampedStage >= 4 {
+            let snipers = min(3, 1 + (locIndex >= 4 ? 1 : 0))
+            for _ in 0..<snipers { spawns.append(StageEnemySpawn(.sniper)) }
+        }
+
+        if clampedStage >= 2 && locIndex >= 3 || clampedStage >= 4 {
+            let splitters = min(3, 1 + (locIndex >= 4 ? 1 : 0))
+            for _ in 0..<splitters { spawns.append(StageEnemySpawn(.splitter)) }
+        }
+
+        let bombCount = (clampedStage >= 3 || locIndex >= 4) ? 2 : 1
+        for _ in 0..<bombCount {
+            spawns.append(StageEnemySpawn(.novaBomb))
+        }
+
+        return StageSpec(location: loc, stage: clampedStage, isBoss: false, spawns: spawns)
     }
 }

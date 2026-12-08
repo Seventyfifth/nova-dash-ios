@@ -6,16 +6,16 @@ struct HUDView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 8) {
-                // Top Row: Score + Wave + Dust/Pause
+                // Top Row: Score + Location/Stage Pill + Dust/Pause
                 HStack(alignment: .center, spacing: 8) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("СЧЁТ")
+                            Text("ОЧКИ")
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
                                 .tracking(1.4)
                                 .foregroundColor(Color.white.opacity(0.6))
                             Text("\(gameState.score)")
-                                .font(.system(size: 24, weight: .black, design: .rounded))
+                                .font(.system(size: 22, weight: .black, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundColor(.white)
                                 .shadow(color: Color(hex: 0x00F0FF, opacity: 0.35), radius: 8)
@@ -23,10 +23,10 @@ struct HUDView: View {
 
                         if gameState.combo >= 2 {
                             Text("x\(gameState.combo)")
-                                .font(.system(size: 13, weight: .black, design: .rounded))
+                                .font(.system(size: 12.5, weight: .black, design: .rounded))
                                 .foregroundColor(Color(hex: 0xFFE38E))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
                                 .background(
                                     LinearGradient(
                                         colors: [Color(hex: 0xFFBE2E, opacity: 0.35), Color(hex: 0xFF3B7F, opacity: 0.35)],
@@ -44,28 +44,29 @@ struct HUDView: View {
 
                     Spacer()
 
-                    // Wave Pill
+                    // Location & Stage Pill
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(gameState.showBossBar ? Color(hex: 0xFF3B7F) : Color(hex: 0x00F0FF))
+                            .fill(gameState.showBossBar ? Color(hex: 0xFF3B7F) : GameContent.location(for: gameState.locationID).accentColor)
                             .frame(width: 6, height: 6)
-                            .shadow(color: gameState.showBossBar ? Color(hex: 0xFF3B7F) : Color(hex: 0x00F0FF), radius: 5)
-                        Text("ВОЛНА \(gameState.wave)")
+                            .shadow(color: gameState.showBossBar ? Color(hex: 0xFF3B7F) : GameContent.location(for: gameState.locationID).accentColor, radius: 5)
+                        Text("ЛОК.\(gameState.locationID) • \(gameState.stage)/\(gameState.totalStages)")
                             .font(.system(size: 11, weight: .heavy, design: .rounded))
-                            .tracking(1.1)
-                            .foregroundColor(Color.white.opacity(0.92))
+                            .tracking(0.8)
+                            .foregroundColor(Color.white.opacity(0.94))
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 11)
                     .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1))
+                    .background(Color(hex: 0x0B1128, opacity: 0.78), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
                     .allowsHitTesting(false)
 
                     Spacer()
 
                     // Dust + Pause
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         DustBadge(amount: gameState.runDust)
+                            .allowsHitTesting(false)
 
                         Button {
                             gameState.pauseGame()
@@ -74,7 +75,7 @@ struct HUDView: View {
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(width: 36, height: 36)
-                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .background(Color(hex: 0x0B1128, opacity: 0.80), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                                         .stroke(Color.white.opacity(0.16), lineWidth: 1)
@@ -86,21 +87,21 @@ struct HUDView: View {
 
                 // Sub Row: Shield Hearts + Dash Charge Bars
                 HStack {
-                    HStack(spacing: 6) {
+                    HStack(spacing: gameState.maxHP > 7 ? 3 : 5) {
                         ForEach(0..<gameState.maxHP, id: \.self) { index in
                             let filled = index < gameState.hp
                             Image(systemName: filled ? "shield.fill" : "shield")
-                                .font(.system(size: 15, weight: .bold))
+                                .font(.system(size: gameState.maxHP > 7 ? 12.5 : 14.5, weight: .bold))
                                 .foregroundColor(filled ? Color(hex: 0xFF4D8D) : Color.white.opacity(0.22))
-                                .shadow(color: filled ? Color(hex: 0xFF4D8D, opacity: 0.65) : .clear, radius: 6)
+                                .shadow(color: filled ? Color(hex: 0xFF4D8D, opacity: 0.65) : .clear, radius: 5)
                                 .scaleEffect(filled ? 1.0 : 0.88)
                         }
                     }
 
                     Spacer()
 
-                    // Dash charges
-                    HStack(spacing: 6) {
+                    let pipWidth: CGFloat = gameState.maxDashCharges >= 5 ? 20 : (gameState.maxDashCharges == 4 ? 23 : 28)
+                    HStack(spacing: 5) {
                         ForEach(0..<gameState.maxDashCharges, id: \.self) { index in
                             let fill = max(0.0, min(1.0, Double(gameState.dashCharge) - Double(index)))
                             let isReady = fill >= 0.999
@@ -126,7 +127,7 @@ struct HUDView: View {
                                         .shadow(color: isReady ? Color(hex: 0x00F0FF, opacity: 0.7) : .clear, radius: 5)
                                 }
                             }
-                            .frame(width: 28, height: 7)
+                            .frame(width: pipWidth, height: 7)
                         }
                     }
                 }
@@ -139,7 +140,7 @@ struct HUDView: View {
                         HStack {
                             Text(gameState.bossName)
                                 .font(.system(size: 11, weight: .heavy, design: .rounded))
-                                .tracking(1.6)
+                                .tracking(1.5)
                                 .foregroundColor(Color(hex: 0xFF94B8))
                             Spacer()
                             Text("\(Int(round(gameState.bossHPFraction * 100)))%")
@@ -149,8 +150,7 @@ struct HUDView: View {
                         }
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.12))
+                                Capsule().fill(Color.white.opacity(0.12))
                                 Capsule()
                                     .fill(
                                         LinearGradient(
@@ -195,8 +195,8 @@ struct HUDView: View {
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                            .background(Color(hex: 0x0B1128, opacity: 0.76), in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 1))
                         }
                     }
                     .padding(.bottom, 4)
@@ -206,16 +206,17 @@ struct HUDView: View {
             .padding(.horizontal, 16)
             .padding(.top, 6)
 
-            // Center Wave Announcement Banner
+            // Center Stage Announcement Banner
             if gameState.showBanner {
                 VStack(spacing: 4) {
                     Text(gameState.bannerSubtitle)
                         .font(.system(size: 11, weight: .heavy, design: .rounded))
-                        .tracking(2.6)
+                        .tracking(2.2)
                         .foregroundColor(gameState.bannerIsBoss ? Color(hex: 0xFF7BA6) : Color(hex: 0x00F0FF))
                     Text(gameState.bannerTitle)
-                        .font(.system(size: 34, weight: .black, design: .rounded))
-                        .tracking(1.5)
+                        .font(.system(size: 30, weight: .black, design: .rounded))
+                        .tracking(1.2)
+                        .multilineTextAlignment(.center)
                         .foregroundStyle(
                             LinearGradient(
                                 colors: gameState.bannerIsBoss
