@@ -1,0 +1,53 @@
+name: Build NovaDash IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS Release archive
+        run: |
+          set -o pipefail
+          xcodebuild clean archive \
+            -project NovaDash.xcodeproj \
+            -scheme NovaDash \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/build/NovaDash.xcarchive" \
+            SKIP_INSTALL=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package NovaDash.ipa
+        run: |
+          mkdir -p "$PWD/build/Payload"
+          cp -R "$PWD/build/NovaDash.xcarchive/Products/Applications/NovaDash.app" "$PWD/build/Payload/"
+          cd "$PWD/build"
+          zip -r -y NovaDash.ipa Payload
+          ls -lh NovaDash.ipa
+
+      - name: Upload NovaDash.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovaDash-IPA
+          path: build/NovaDash.ipa
+          if-no-files-found: error
